@@ -93,6 +93,8 @@ pixelDy = round(vy / pel)
 
 With `candidates >= 2` in GPU modes 2 and 3, the second candidate replaces `-2 * flow` with `otherFlow - flow` for each axis, where `otherFlow` is the opposite direction's reduced flow at the same block. It uses the same scaling, rounding and clamping. With `candidates=3`, zero motion is also considered. The lowest SAD wins independently in each direction. Duplicate vectors are skipped and ties retain the earlier candidate.
 
+With `refine=True`, GPU modes 2 and 3 then score offsets `(+pel, 0)`, `(-pel, 0)`, `(0, +pel)` and `(0, -pel)` in vector units from the same winning vector. Out-of-bounds neighbors are skipped. The vector and its SAD are replaced together only on strict improvement. A zero SAD ends the search.
+
 ## Synthetic SAD formula
 
 For each pixel in the block:

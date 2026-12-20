@@ -47,6 +47,7 @@ int weighted_sad;
 float sad_y;
 float sad_uv;
 int candidates;
+int refine;
 } p;
 
 int clampi(int value, int limit)
@@ -300,6 +301,24 @@ needs_zero = best.sad != 0u && original != ivec2(0) && difference != ivec2(0);
 return best;
 }
 
+MotionVector refine_vector(MotionVector best, int block_x, int block_y, bool swap_sad_images)
+{
+// Search one pixel around the original winner, never around a newly improved neighbor.
+const ivec2 offsets[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+ivec2 center = ivec2(best.x, best.y);
+for (int i = 0; i < 4 && best.sad != 0u; i++)
+{
+ivec2 candidate = center + offsets[i] * p.pel;
+if (clamp_mv_component(candidate.x, block_x, p.block_size_x, p.image_w, p.pad_x) != candidate.x ||
+clamp_mv_component(candidate.y, block_y, p.block_size_y, p.image_h, p.pad_y) != candidate.y)
+continue;
+MotionVector other = score_vector(candidate, block_x, block_y, swap_sad_images);
+if (other.sad < best.sad)
+best = other;
+}
+return best;
+}
+
 void store_vector(int vector_index, MotionVector motion)
 {
 int output_index = vector_index * p.output_words_per_vector;
@@ -343,6 +362,11 @@ if (stationary.sad < backward.sad)
 backward = stationary;
 if (stationary.sad < forward_mv.sad)
 forward_mv = stationary;
+}
+if (p.refine != 0)
+{
+backward = refine_vector(backward, block_x, block_y, false);
+forward_mv = refine_vector(forward_mv, block_x, block_y, true);
 }
 store_vector(block_index, backward);
 store_vector(block_count + block_index, forward_mv);

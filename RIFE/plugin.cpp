@@ -274,6 +274,8 @@ struct MotionVectorConfig final {
     bool useChroma;
     bool weightedSad;
     int candidates;
+    bool refine;
+    int stages;
     int blockSizeX;
     int blockSizeY;
     int overlapX;
@@ -642,6 +644,8 @@ static void printMotionVectorInvocation(const char* const functionName, const in
             << " vpad=" << config.vPadding
             << " block_reduce=" << config.blockReduce
             << " candidates=" << config.candidates
+            << " refine=" << config.refine
+            << " stages=" << config.stages
             << " chroma=" << config.useChroma
             << " weighted_sad=" << config.weightedSad
             << " sad_y=" << config.sadY
@@ -2483,6 +2487,7 @@ static RIFEGpuMotionVectorConfig createRIFEGpuMotionVectorConfig(const MotionVec
     vectorConfig.useChroma = config.useChroma ? 1 : 0;
     vectorConfig.weightedSad = config.weightedSad ? 1 : 0;
     vectorConfig.candidates = config.candidates;
+    vectorConfig.refine = config.refine ? 1 : 0;
     vectorConfig.motionScaleX = config.motionScaleX;
     vectorConfig.motionScaleY = config.motionScaleY;
     vectorConfig.sadY = config.sadY;
@@ -3268,6 +3273,12 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
             throw "candidates must be 1, 2 or 3";
         if (mvCandidates > 1 && pairData->mvExportBackend != MotionVectorExportBackend::GpuFull && pairData->mvExportBackend != MotionVectorExportBackend::GpuFullPacked)
             throw "multiple candidates require gpu_mode=2 or gpu_mode=3";
+        const auto mvRefine = !!vsapi->mapGetInt(in, "refine", 0, &err);
+        if (mvRefine && pairData->mvExportBackend != MotionVectorExportBackend::GpuFull && pairData->mvExportBackend != MotionVectorExportBackend::GpuFullPacked)
+            throw "refine requires gpu_mode=2 or gpu_mode=3";
+        const auto mvStages = vsapi->mapGetIntSaturated(in, "stages", 0, &err);
+        if (mvStages != 0 && mvStages != 2 && mvStages != 3)
+            throw "stages must be 0 (full model), 2 or 3";
         const auto hasSadY = vsapi->mapNumElements(in, "sad_y") > 0;
         const auto hasSadUV = vsapi->mapNumElements(in, "sad_uv") > 0;
         const auto mvWeightedSad = hasSadY || hasSadUV;
@@ -3306,6 +3317,8 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
 
         if (!supportsMotionVectorExport(resolvedModel))
             throw RIFEMVModelRequirementError;
+        if (mvStages && (!resolvedModel.rifeV2 || resolvedModel.modelPath.find("rife-v3.1") == std::string::npos))
+            throw "explicit stage counts require RIFE 3.1";
 
         if (mvBlockSizeX < 1)
             throw "blksize_x must be at least 1";
@@ -3359,6 +3372,8 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
                                                       mvOverlapX, mvOverlapY, mvPel, mvDelta,
                                                       mvBits, mvHPadding, mvVPadding, mvBlockReduce, mvWeightedSad, mvSadY, mvSadUV);
         pairData->mvConfig.candidates = mvCandidates;
+        pairData->mvConfig.refine = mvRefine;
+        pairData->mvConfig.stages = mvStages;
         const auto useGpuFull = pairData->mvExportBackend == MotionVectorExportBackend::GpuFull;
         const auto useGpuFullPacked = pairData->mvExportBackend == MotionVectorExportBackend::GpuFullPacked;
         if (useGpuFull || useGpuFullPacked)
@@ -3420,6 +3435,10 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
                                                 resolvedModel.padding, flowResizeMode, resolvedModel.disableVulkanFp16,
                                                 useGpuFull || useGpuFullPacked);
         loadRIFEModel(*pairData->rife, resolvedModel.modelPath);
+        if (mvStages == 2 && !pairData->rife->select_two_stage_flow()) {
+            pairData->rife.reset();
+            throw "stages=2 requires a RIFE 3.1 graph with a separate two-stage flow sum";
+        }
     } catch (const std::exception& error) {
         vsapi->mapSetError(out, ("RIFEMV: "s + error.what()).c_str());
         vsapi->freeNode(pairData->node);
@@ -3527,7 +3546,9 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                              "vpad:int:opt;"
                              "block_reduce:int:opt;"
                              "chroma:int:opt;"
-                             "candidates:int:opt;",
+                             "candidates:int:opt;"
+                             "refine:int:opt;"
+                             "stages:int:opt;",
                              "clip:vnode[];",
                              rifeMVCreate, nullptr, plugin);
 }

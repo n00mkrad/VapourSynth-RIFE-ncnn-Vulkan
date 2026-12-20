@@ -86,6 +86,7 @@ struct RIFEGpuMotionVectorConfig final {
     int useChroma;
     int weightedSad;
     int candidates;
+    int refine;
     float motionScaleX;
     float motionScaleY;
     float sadY;
@@ -111,6 +112,7 @@ public:
          int padding = 32, FlowResizeMode flow_resize_mode = FlowResizeMode::Auto, bool disable_vulkan_fp16 = false,
          bool enable_gpu_mv_full = false);
     ~RIFE();
+    bool select_two_stage_flow();
 
 #if _WIN32
     int load(const std::wstring& modeldir);
@@ -197,7 +199,7 @@ private:
     bool disable_vulkan_fp16;
     bool enable_gpu_mv_full;
     int padding;
-    std::string rife_v4_flow_blob_name;
+    std::string flow_blob_name;
     std::unique_ptr<ncnn::VkBlobAllocator> gpu_input_cache_allocator;
     mutable std::mutex gpu_input_cache_process_mutex;
     mutable std::mutex gpu_input_cache_mutex;

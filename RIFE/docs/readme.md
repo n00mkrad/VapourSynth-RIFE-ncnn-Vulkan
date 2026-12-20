@@ -169,6 +169,12 @@ Both DLLs can be loaded simultaneously. The examples below use the current `rmv`
   Default: `1` (original RIFE vector). In GPU modes 2 and 3, `2` also evaluates the difference between the two predicted flow fields, and `3` additionally evaluates zero motion.
   Each direction keeps the lowest-SAD candidate, preferring the first on ties. Extra candidates use the same inference pass.
 
+- `refine`
+  Default: `False`. GPU modes 2 and 3 can check the four positions one pixel right, left, down and up from the winning vector. Only a strictly lower SAD changes the vector. Works with any `candidates` setting.
+
+- `stages`
+  Default: `0` (full model). RIFE 3.1 also accepts `3` (full inference) or `2` (skip the final network refinement stage). Two stages trade motion accuracy for speed without changing the block grid or SAD source. This setting applies to the current call only.
+
 - `chroma`
   If enabled, synthetic SAD includes all RGB channels by default. Otherwise it uses luma only.
   When `sad_y` or `sad_uv` is provided with `gpu_mode=2` or `gpu_mode=3`, this must be enabled and SAD uses weighted synthetic Y/Cb/Cr instead of RGB-channel SAD.
@@ -256,7 +262,7 @@ mvfw = core.rmv.ScaleGrid(mvfw, sad_scale=0.75)
 ### Signature
 
 ```python
-mvbw, mvfw = core.rmv.RIFEMV(clip, model_path=..., sad_clip=None, gpu_id=default_gpu, gpu_thread=2, shared_flow_inflight=None, shared_luma_cache=True, shared_packed_cache=True, packed_cache_mib=256, flow_scale=1.0, res_scale=1.0, cpu_flow_resize=None, gpu_mode=0, perf_stats=False, blksize_x=16, blksize_y=None, overlap_x=None, overlap_y=None, pel=1, delta=1, bits=8, sad_y=None, sad_uv=None, sad_stats=False, motion_stats=False, matrix_in_s=None, range_in_s=None, hpad=0, vpad=0, block_reduce=1, chroma=0, candidates=1)
+mvbw, mvfw = core.rmv.RIFEMV(clip, model_path=..., sad_clip=None, gpu_id=default_gpu, gpu_thread=2, shared_flow_inflight=None, shared_luma_cache=True, shared_packed_cache=True, packed_cache_mib=256, flow_scale=1.0, res_scale=1.0, cpu_flow_resize=None, gpu_mode=0, perf_stats=False, blksize_x=16, blksize_y=None, overlap_x=None, overlap_y=None, pel=1, delta=1, bits=8, sad_y=None, sad_uv=None, sad_stats=False, motion_stats=False, matrix_in_s=None, range_in_s=None, hpad=0, vpad=0, block_reduce=1, chroma=0, candidates=1, refine=False, stages=0)
 ```
 
 ### Return value
@@ -335,10 +341,13 @@ bw3, fw3 = core.rmv.RIFEMV(clip, model_path=rife_mdl, delta=3)
 
 ### Example with Degrain2
 
+With RIFE 3.1, you can keep full inference for delta 1, use two stages for delta 2 and refine both sets of vectors on the GPU:
+
 ```python
 sup = core.mv.Super(clip, pel=1, hpad=0, vpad=0, levels=1)
-bw1, fw1 = core.rmv.RIFEMV(clip, model_path=rife_mdl, delta=1)
-bw2, fw2 = core.rmv.RIFEMV(clip, model_path=rife_mdl, delta=2)
+opts = dict(model_path=rife_mdl, gpu_mode=2, candidates=3, refine=True)
+bw1, fw1 = core.rmv.RIFEMV(clip, delta=1, **opts)
+bw2, fw2 = core.rmv.RIFEMV(clip, delta=2, stages=2, **opts)
 
 den = core.mv.Degrain2(clip, sup, bw1, fw1, bw2, fw2, thsad=500)
 ```

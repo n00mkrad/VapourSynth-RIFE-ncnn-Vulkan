@@ -108,6 +108,7 @@ The shader performs:
 - vector clamping
 - pixel displacement conversion
 - raw SAD (`chroma=0`: luma SAD, `chroma=1`: RGB SAD, or weighted synthetic Y/Cb/Cr SAD when `sad_y` or `sad_uv` is provided)
+- optional [candidate selection and local refinement](sad_computation.md#flow-path) before readback
 
 The CPU still performs:
 

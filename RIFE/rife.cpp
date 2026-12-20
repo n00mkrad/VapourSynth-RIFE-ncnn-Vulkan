@@ -47,7 +47,7 @@ RIFE::RIFE(int gpuid, float _flow_scale, int _num_threads, bool _rife_v2, bool _
     disable_vulkan_fp16 = _disable_vulkan_fp16;
     enable_gpu_mv_full = _enable_gpu_mv_full;
     padding = _padding;
-    rife_v4_flow_blob_name.clear();
+    flow_blob_name = "flow";
     if (vkdev && enable_gpu_mv_full)
         gpu_input_cache_allocator = std::make_unique<ncnn::VkBlobAllocator>(vkdev, 64u * 1024u * 1024u);
 }
@@ -144,6 +144,39 @@ static bool starts_with(const std::string& value, const char* prefix)
 {
     const auto prefix_len = std::strlen(prefix);
     return value.size() >= prefix_len && value.compare(0, prefix_len, prefix) == 0;
+}
+
+bool RIFE::select_two_stage_flow()
+{
+    // RIFE 3.1 adds the third-stage residual to the sum of the first two flows.
+    // Extracting that sum avoids evaluating the last warp and refinement branch.
+    const auto& blobs = flownet.blobs();
+    const auto& layers = flownet.layers();
+    const auto producer = [&](int blob) -> const ncnn::Layer* {
+        if (blob < 0 || blob >= static_cast<int>(blobs.size()))
+            return nullptr;
+        const auto idx = blobs[blob].producer;
+        return idx >= 0 && idx < static_cast<int>(layers.size()) ? layers[idx] : nullptr;
+    };
+    const auto flow = std::find_if(blobs.begin(), blobs.end(), [](const auto& blob) { return blob.name == "flow"; });
+    if (flow == blobs.end())
+        return false;
+    const auto* final_add = producer(static_cast<int>(flow - blobs.begin()));
+    if (!final_add || final_add->type != "BinaryOp" || final_add->bottoms.size() != 2)
+        return false;
+    const int sum_blob = final_add->bottoms[0];
+    const auto* sum = producer(sum_blob);
+    const auto* residual = producer(final_add->bottoms[1]);
+    if (!sum || sum->type != "BinaryOp" || sum->bottoms.size() != 2 || !residual || residual->type != "Deconvolution")
+        return false;
+    for (const int input : sum->bottoms)
+    {
+        const auto* split = producer(input);
+        if (!split || split->type != "Split")
+            return false;
+    }
+    flow_blob_name = blobs[sum_blob].name;
+    return !flow_blob_name.empty();
 }
 
 static std::string detect_v4_flow_blob_name(const ncnn::Net& flownet)
@@ -307,7 +340,7 @@ int RIFE::load(const std::string& modeldir)
 #endif
 
     if (rife_v4)
-        rife_v4_flow_blob_name = detect_v4_flow_blob_name(flownet);
+        flow_blob_name = detect_v4_flow_blob_name(flownet);
 
     // initialize preprocess pipeline
     if (vkdev)
@@ -1114,7 +1147,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
             ex.input("in1", in1_gpu_padded);
             ex.input("in2", timestep_gpu_padded);
 
-            if (!extract_v4_flow_blob(ex, cmd, flow, rife_v4_flow_blob_name))
+            if (!extract_v4_flow_blob(ex, cmd, flow, flow_blob_name))
             {
                 if (collect_perf)
                     perf->inferenceRecordNs += monotonic_now_ns() - inference_record_start_ns;
@@ -1132,7 +1165,8 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
             ex.input("input1", in1_gpu_padded_downscaled);
 
             ncnn::VkMat flow_downscaled;
-            ex.extract("flow", flow_downscaled, cmd);
+            if (ex.extract(flow_blob_name.c_str(), flow_downscaled, cmd) != 0 || flow_downscaled.empty())
+                return -1;
 
             ncnn::VkMat flow_half;
             rife_flow_resize_flow->forward(flow_downscaled, flow_half, cmd, opt);
@@ -1142,7 +1176,8 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         {
             ex.input("input0", in0_gpu_padded);
             ex.input("input1", in1_gpu_padded);
-            ex.extract("flow", flow, cmd);
+            if (ex.extract(flow_blob_name.c_str(), flow, cmd) != 0 || flow.empty())
+                return -1;
         }
         if (collect_perf)
             perf->inferenceRecordNs += monotonic_now_ns() - inference_record_start_ns;
@@ -1249,7 +1284,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         bindings[2] = sad_in1_gpu_ref;
         bindings[3] = vectors_gpu;
 
-        std::vector<ncnn::vk_constant_type> constants(29);
+        std::vector<ncnn::vk_constant_type> constants(30);
         constants[0].i = flow_readback_source.w;
         constants[1].i = w;
         constants[2].i = h;
@@ -1279,6 +1314,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         constants[26].f = vector_config->sadY;
         constants[27].f = vector_config->sadUV;
         constants[28].i = vector_config->candidates;
+        constants[29].i = vector_config->refine;
 
         ncnn::Mat vector_dispatcher(block_count, static_cast<void*>(nullptr));
         cmd.record_pipeline(rife_mv_full, bindings, std::vector<ncnn::VkImageMat>{}, constants, vector_dispatcher);
