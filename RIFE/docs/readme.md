@@ -33,7 +33,7 @@ Both DLLs can be loaded simultaneously. The examples below use the current `rmv`
 - Motion-vector export supports `rife-v3.1`, `rife-v3.9`, and `rife-v4.2+` model families.
 - Legacy `rife-v4` as well as `rife-v4.0` and `rife-v4.1` are not supported for motion-vector export.
 - Motion-vector APIs accept either constant-format `RGBS` or constant-format `YUV`. Non-`RGBS` `YUV` input is converted internally to `RGBS` for RIFE inference.
-- MVTools metadata is derived from the main `clip`. For non-`RGBS` input, the original input clip is used as the metadata source automatically.
+- MVTools metadata is derived from the main `clip` before RGB conversion. Match its chroma subsampling to the downstream clip and `mv.Super`. For example, pass YUV420 directly when degraining YUV420; vectors generated from RGBS describe unsubsampled chroma.
 - The main `clip` is always used for RIFE motion estimation. The optional `sad_clip` is only used as the source-sized reference signal for synthetic SAD calculation and must match `clip` width, height, and frame count.
 - Vector clips are `Gray8` carrier clips with black pixel planes. Motion vectors and SAD data live in frame properties.
 - Frames without a valid reference still export invalid MVTools vectors as before.
@@ -79,6 +79,11 @@ Both DLLs can be loaded simultaneously. The examples below use the current `rmv`
   String values are not accepted.
   See [GPU export modes](gpu-modes.md) for details and tradeoffs.
 
+- `fp16_upload`
+  Default: `False` (FP32). Pack RGB samples into FP16 on the CPU before upload, halving the sample storage and transfer size without enabling FP16 arithmetic.
+  Requires AVX and F16C on the CPU and Vulkan FP16 storage enabled for the GPU and model.
+  In GPU modes 2 and 3, SAD also reads FP16 samples, including for a separate `sad_clip`. Rounding can change SAD and which vector wins. Modes 0 and 1 still compute SAD from the original CPU frames.
+
 - `shared_flow_inflight`
   Global in-flight cap for motion-vector flow inference shared across filter instances on the same GPU.
   Default: GPU compute queue count.
@@ -98,7 +103,7 @@ Both DLLs can be loaded simultaneously. The examples below use the current `rmv`
   Default: `True`.
   `True` / `1` enables cross-instance sharing for the same logical source clip and inference setup.
   `False` / `0` keeps packed-frame reuse local to the current filter instance only.
-  Automatic sharing is scoped by source clip identity, packed dimensions, cache capacity and, for YUV input, the explicit `matrix_in_s` / `range_in_s` override state. In props-driven conversion mode, sharing assumes stable `_Matrix` and `_Range` frame properties for that clip.
+  Automatic sharing is scoped by source clip identity, packed dimensions, upload precision, cache capacity and, for YUV input, the explicit `matrix_in_s` / `range_in_s` override state. In props-driven conversion mode, sharing assumes stable `_Matrix` and `_Range` frame properties for that clip.
 
 - `packed_cache_mib`
   Memory budget (MiB) for packed inference-frame cache entries.
@@ -262,7 +267,7 @@ mvfw = core.rmv.ScaleGrid(mvfw, sad_scale=0.75)
 ### Signature
 
 ```python
-mvbw, mvfw = core.rmv.RIFEMV(clip, model_path=..., sad_clip=None, gpu_id=default_gpu, gpu_thread=2, shared_flow_inflight=None, shared_luma_cache=True, shared_packed_cache=True, packed_cache_mib=256, flow_scale=1.0, res_scale=1.0, cpu_flow_resize=None, gpu_mode=0, perf_stats=False, blksize_x=16, blksize_y=None, overlap_x=None, overlap_y=None, pel=1, delta=1, bits=8, sad_y=None, sad_uv=None, sad_stats=False, motion_stats=False, matrix_in_s=None, range_in_s=None, hpad=0, vpad=0, block_reduce=1, chroma=0, candidates=1, refine=False, stages=0)
+mvbw, mvfw = core.rmv.RIFEMV(clip, model_path=..., sad_clip=None, gpu_id=default_gpu, gpu_thread=2, shared_flow_inflight=None, shared_luma_cache=True, shared_packed_cache=True, packed_cache_mib=256, flow_scale=1.0, res_scale=1.0, cpu_flow_resize=None, gpu_mode=0, perf_stats=False, blksize_x=16, blksize_y=None, overlap_x=None, overlap_y=None, pel=1, delta=1, bits=8, sad_y=None, sad_uv=None, sad_stats=False, motion_stats=False, matrix_in_s=None, range_in_s=None, hpad=0, vpad=0, block_reduce=1, chroma=0, candidates=1, refine=False, stages=0, fp16_upload=False)
 ```
 
 ### Return value

@@ -22,7 +22,7 @@ The same `sad` formula is used in all vector-export paths:
 
 ## Inputs
 
-- `current`, `reference`: planar RGB `float32` SAD reference frames being compared; `current` is the frame whose block is being scored, `reference` is the frame sampled at the motion-shifted position. By default these come from `clip`, but when `sad_clip` is provided they come from `sad_clip`; RIFE motion estimation still uses `clip`.
+- `current`, `reference`: planar RGB SAD reference frames from `sad_clip` if supplied, otherwise `clip`. The current block is compared to the motion-shifted reference block. In GPU modes 2 and 3, `fp16_upload=True` rounds the samples to FP16 before the usual SAD quantization. Otherwise SAD uses FP32 source samples. RIFE motion estimation always uses `clip`.
 - `width`, `height`: dimensions of a single plane in pixels
 - `stride`: distance between the start of one row and the next, measured in float samples rather than bytes
 - `blockSize = mv_block_size`: square block size used for each exported motion vector

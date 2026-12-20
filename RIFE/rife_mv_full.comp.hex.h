@@ -5,8 +5,8 @@ static const char rife_mv_full_comp_data[] = R"glsl(#version 450
 #endif
 
 layout (binding = 0) readonly buffer flow_blob { sfpvec4 flow_blob_data[]; };
-layout (binding = 1) readonly buffer current_blob { float current_blob_data[]; };
-layout (binding = 2) readonly buffer reference_blob { float reference_blob_data[]; };
+layout (binding = 1) readonly buffer current_blob { rmv_input current_blob_data[]; };
+layout (binding = 2) readonly buffer reference_blob { rmv_input reference_blob_data[]; };
 layout (binding = 3) writeonly buffer vector_blob { uint vector_blob_data[]; };
 
 layout (push_constant) uniform parameter
@@ -75,17 +75,17 @@ return rounded / p.max_sample;
 vec3 load_current_rgb(int x, int y)
 {
 int idx = y * p.image_w + x;
-return vec3(round_sample(current_blob_data[idx]),
-round_sample(current_blob_data[p.image_cstep + idx]),
-round_sample(current_blob_data[p.image_cstep * 2 + idx]));
+return vec3(round_sample(float(current_blob_data[idx])),
+round_sample(float(current_blob_data[p.image_cstep + idx])),
+round_sample(float(current_blob_data[p.image_cstep * 2 + idx])));
 }
 
 vec3 load_reference_rgb(int x, int y)
 {
 int idx = y * p.image_w + x;
-return vec3(round_sample(reference_blob_data[idx]),
-round_sample(reference_blob_data[p.image_cstep + idx]),
-round_sample(reference_blob_data[p.image_cstep * 2 + idx]));
+return vec3(round_sample(float(reference_blob_data[idx])),
+round_sample(float(reference_blob_data[p.image_cstep + idx])),
+round_sample(float(reference_blob_data[p.image_cstep * 2 + idx])));
 }
 
 vec4 load_flow(int x, int y)

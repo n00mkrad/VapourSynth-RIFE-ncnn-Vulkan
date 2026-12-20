@@ -23,6 +23,12 @@
 #include <unordered_map>
 #include <vector>
 #include <iostream>
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+#include <immintrin.h>
+#define RIFEMV_X86 1
+#else
+#define RIFEMV_X86 0
+#endif
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
 #define RIFEMV_HAS_SSE2 1
@@ -36,6 +42,7 @@
 #include "MotionVectorGrid.h"
 #include "ScaleGrid.h"
 #include "rife.h"
+#include "cpu.h"
 
 using namespace std::literals;
 
@@ -136,6 +143,7 @@ struct MotionVectorPackedCache final {
     std::unordered_map<int, MotionVectorPackedCacheEntry> entries;
     std::deque<int> lru;
     size_t maxEntries;
+    bool fp16;
 };
 
 struct SharedMotionVectorLumaCacheKey final {
@@ -174,6 +182,7 @@ struct SharedMotionVectorLumaCacheKeyHash final {
 struct SharedMotionVectorPackedCacheKey final {
     uintptr_t sourceIdentity;
     size_t maxEntries;
+    bool fp16;
     int inferenceWidth;
     int inferenceHeight;
     bool convertedFromYUV;
@@ -183,6 +192,7 @@ struct SharedMotionVectorPackedCacheKey final {
     bool operator==(const SharedMotionVectorPackedCacheKey& other) const noexcept {
         return sourceIdentity == other.sourceIdentity &&
                maxEntries == other.maxEntries &&
+               fp16 == other.fp16 &&
                inferenceWidth == other.inferenceWidth &&
                inferenceHeight == other.inferenceHeight &&
                convertedFromYUV == other.convertedFromYUV &&
@@ -195,6 +205,7 @@ struct SharedMotionVectorPackedCacheKeyHash final {
     size_t operator()(const SharedMotionVectorPackedCacheKey& key) const noexcept {
         size_t hash = std::hash<uintptr_t>{}(key.sourceIdentity);
         hash ^= std::hash<size_t>{}(key.maxEntries) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        hash ^= std::hash<bool>{}(key.fp16) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         hash ^= std::hash<int>{}(key.inferenceWidth) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         hash ^= std::hash<int>{}(key.inferenceHeight) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         hash ^= std::hash<bool>{}(key.convertedFromYUV) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
@@ -276,6 +287,7 @@ struct MotionVectorConfig final {
     int candidates;
     bool refine;
     int stages;
+    bool fp16Upload;
     int blockSizeX;
     int blockSizeY;
     int overlapX;
@@ -646,6 +658,7 @@ static void printMotionVectorInvocation(const char* const functionName, const in
             << " candidates=" << config.candidates
             << " refine=" << config.refine
             << " stages=" << config.stages
+            << " fp16_upload=" << config.fp16Upload
             << " chroma=" << config.useChroma
             << " weighted_sad=" << config.weightedSad
             << " sad_y=" << config.sadY
@@ -881,16 +894,16 @@ static std::shared_ptr<MotionVectorLumaCache> acquireSharedLumaCache(const Share
     return created;
 }
 
-static size_t computePackedFrameBytes(const int width, const int height) {
-    const auto planeBytes = static_cast<size_t>(width) * height * sizeof(float);
+static size_t computePackedFrameBytes(const int width, const int height, const bool fp16) {
+    const auto planeBytes = static_cast<size_t>(width) * height * (fp16 ? sizeof(uint16_t) : sizeof(float));
     const auto alignedPlaneBytes = (planeBytes + 15u) & ~static_cast<size_t>(15u);
     return alignedPlaneBytes * 3u;
 }
 
-static size_t computePackedCacheMaxEntries(const int width, const int height, const int packedCacheMiB) {
+static size_t computePackedCacheMaxEntries(const int width, const int height, const int packedCacheMiB, const bool fp16) {
     constexpr size_t minEntries = 2;
     constexpr size_t maxEntries = 4096;
-    const auto frameBytes = computePackedFrameBytes(width, height);
+    const auto frameBytes = computePackedFrameBytes(width, height, fp16);
     const auto budgetBytes = static_cast<size_t>(packedCacheMiB) * 1024u * 1024u;
     if (frameBytes == 0)
         return minEntries;
@@ -899,9 +912,10 @@ static size_t computePackedCacheMaxEntries(const int width, const int height, co
     return std::min(entries, maxEntries);
 }
 
-static std::shared_ptr<MotionVectorPackedCache> createMotionVectorPackedCache(const size_t maxEntries) {
+static std::shared_ptr<MotionVectorPackedCache> createMotionVectorPackedCache(const size_t maxEntries, const bool fp16) {
     auto cache = std::make_shared<MotionVectorPackedCache>();
     cache->maxEntries = maxEntries;
+    cache->fp16 = fp16;
     return cache;
 }
 
@@ -918,7 +932,7 @@ static std::shared_ptr<MotionVectorPackedCache> acquireSharedPackedCache(const S
             return existing;
     }
 
-    auto created = createMotionVectorPackedCache(key.maxEntries);
+    auto created = createMotionVectorPackedCache(key.maxEntries, key.fp16);
     caches[key] = created;
     return created;
 }
@@ -953,13 +967,40 @@ static void pruneMotionVectorPackedCache(const std::shared_ptr<MotionVectorPacke
     }
 }
 
-static void buildPackedInferenceFrame(const VSFrame* frame, const int width, const int height,
+#if RIFEMV_X86
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx,f16c")))
+#else
+__declspec(noinline)
+#endif
+static void packHalfPlane(const float* src, const int stride, uint16_t* dst, const int width, const int height) noexcept {
+    // Match the Vulkan FP16 conversion, including on rows that end in a partial vector.
+    constexpr int rounding = _MM_FROUND_TO_NEAREST_INT;
+    for (int y = 0; y < height; y++) {
+        int x = 0;
+        for (; x + 8 <= width; x += 8)
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), _mm256_cvtps_ph(_mm256_loadu_ps(src + x), rounding));
+        for (; x < width; x++)
+            dst[x] = static_cast<uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(src[x]), rounding)));
+        src += stride;
+        dst += width;
+    }
+}
+#endif
+
+static void buildPackedInferenceFrame(const VSFrame* frame, const int width, const int height, const bool fp16,
                                       const VSAPI* vsapi, ncnn::Mat& packed) noexcept {
-    packed.create(width, height, 3, sizeof(float), 1);
+    packed.create(width, height, 3, fp16 ? sizeof(uint16_t) : sizeof(float), 1);
     for (auto plane = 0; plane < 3; plane++) {
         const auto stride = static_cast<int>(vsapi->getStride(frame, plane) / vsapi->getVideoFrameFormat(frame)->bytesPerSample);
         const auto* src = reinterpret_cast<const float*>(vsapi->getReadPtr(frame, plane));
         auto planeMat = packed.channel(plane);
+#if RIFEMV_X86
+        if (fp16) {
+            packHalfPlane(src, stride, static_cast<uint16_t*>(planeMat), width, height);
+            continue;
+        }
+#endif
         auto* dst = static_cast<float*>(planeMat);
         if (stride == width) {
             std::memcpy(dst, src, static_cast<size_t>(width) * height * sizeof(float));
@@ -981,7 +1022,7 @@ static std::shared_ptr<const ncnn::Mat> getOrCreatePackedInferenceFrame(const st
     if (!cache) {
         auto packed = std::make_shared<ncnn::Mat>();
         const auto buildStartNs = perf ? monotonicNowNs() : 0;
-        buildPackedInferenceFrame(frame, width, height, vsapi, *packed);
+        buildPackedInferenceFrame(frame, width, height, false, vsapi, *packed);
         if (perf)
             accumulatePerfStat(perf->packedBuildNs, monotonicNowNs() - buildStartNs);
         return packed;
@@ -1021,7 +1062,7 @@ static std::shared_ptr<const ncnn::Mat> getOrCreatePackedInferenceFrame(const st
 
         auto packed = std::make_shared<ncnn::Mat>();
         const auto buildStartNs = perf ? monotonicNowNs() : 0;
-        buildPackedInferenceFrame(frame, width, height, vsapi, *packed);
+        buildPackedInferenceFrame(frame, width, height, cache->fp16, vsapi, *packed);
         if (perf)
             accumulatePerfStat(perf->packedBuildNs, monotonicNowNs() - buildStartNs);
 
@@ -3274,6 +3315,7 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         if (mvCandidates > 1 && pairData->mvExportBackend != MotionVectorExportBackend::GpuFull && pairData->mvExportBackend != MotionVectorExportBackend::GpuFullPacked)
             throw "multiple candidates require gpu_mode=2 or gpu_mode=3";
         const auto mvRefine = !!vsapi->mapGetInt(in, "refine", 0, &err);
+        const auto fp16Upload = !!vsapi->mapGetInt(in, "fp16_upload", 0, &err);
         if (mvRefine && pairData->mvExportBackend != MotionVectorExportBackend::GpuFull && pairData->mvExportBackend != MotionVectorExportBackend::GpuFullPacked)
             throw "refine requires gpu_mode=2 or gpu_mode=3";
         const auto mvStages = vsapi->mapGetIntSaturated(in, "stages", 0, &err);
@@ -3312,6 +3354,10 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         validateAndNormalizeFlowScale(flowScale);
         validateResScale(resScale);
         const auto resolvedModel = resolveRIFEModel(modelPath);
+        if (fp16Upload && (!RIFEMV_X86 || !ncnn::cpu_support_x86_avx() || !ncnn::cpu_support_x86_f16c()))
+            throw "fp16_upload requires a CPU with AVX and F16C";
+        if (fp16Upload && (resolvedModel.disableVulkanFp16 || !ncnn::get_gpu_info(gpuId).support_fp16_storage()))
+            throw "fp16_upload requires Vulkan FP16 storage enabled for this GPU and model";
         if (isEarlyUnsupportedRIFEV4Model(resolvedModel.modelPath))
             throw RIFEMVUnsupportedEarlyV4Error;
 
@@ -3374,6 +3420,7 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         pairData->mvConfig.candidates = mvCandidates;
         pairData->mvConfig.refine = mvRefine;
         pairData->mvConfig.stages = mvStages;
+        pairData->mvConfig.fp16Upload = fp16Upload;
         const auto useGpuFull = pairData->mvExportBackend == MotionVectorExportBackend::GpuFull;
         const auto useGpuFullPacked = pairData->mvExportBackend == MotionVectorExportBackend::GpuFullPacked;
         if (useGpuFull || useGpuFullPacked)
@@ -3406,14 +3453,15 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         }
         // GPU-full inputs have equal dimensions. Split the budget when SAD uses a separate signal.
         const auto separateSadCache = (useGpuFull || useGpuFullPacked) && !clipSet.sourceMatchesInference;
-        const auto totalEntries = computePackedCacheMaxEntries(clipSet.inferenceVi.width, clipSet.inferenceVi.height, packedCacheMiB);
+        const auto totalEntries = computePackedCacheMaxEntries(clipSet.inferenceVi.width, clipSet.inferenceVi.height, packedCacheMiB, fp16Upload);
         const auto maxEntries = separateSadCache ? std::max<size_t>(2, totalEntries / 2) : totalEntries;
         const auto acquirePackedCache = [&](const uintptr_t identity, const bool convertedFromYUV) {
             if (!sharedPackedCacheEnabled)
-                return createMotionVectorPackedCache(maxEntries);
+                return createMotionVectorPackedCache(maxEntries, fp16Upload);
             SharedMotionVectorPackedCacheKey key{};
             key.sourceIdentity = identity;
             key.maxEntries = maxEntries;
+            key.fp16 = fp16Upload;
             key.inferenceWidth = clipSet.inferenceVi.width;
             key.inferenceHeight = clipSet.inferenceVi.height;
             key.convertedFromYUV = convertedFromYUV;
@@ -3433,7 +3481,7 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         }
         pairData->rife = std::make_unique<RIFE>(gpuId, flowScale, 1, resolvedModel.rifeV2, resolvedModel.rifeV4,
                                                 resolvedModel.padding, flowResizeMode, resolvedModel.disableVulkanFp16,
-                                                useGpuFull || useGpuFullPacked);
+                                                useGpuFull || useGpuFullPacked, fp16Upload);
         loadRIFEModel(*pairData->rife, resolvedModel.modelPath);
         if (mvStages == 2 && !pairData->rife->select_two_stage_flow()) {
             pairData->rife.reset();
@@ -3548,7 +3596,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                              "chroma:int:opt;"
                              "candidates:int:opt;"
                              "refine:int:opt;"
-                             "stages:int:opt;",
+                             "stages:int:opt;"
+                             "fp16_upload:int:opt;",
                              "clip:vnode[];",
                              rifeMVCreate, nullptr, plugin);
 }

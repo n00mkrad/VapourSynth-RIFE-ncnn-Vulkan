@@ -13,7 +13,7 @@ layout (constant_id = 0) const int bgr = 0;
 #if NCNN_int8_storage
 layout (binding = 0) readonly buffer bottom_blob { uint8_t bottom_blob_data[]; };
 #else
-layout (binding = 0) readonly buffer bottom_blob { float bottom_blob_data[]; };
+layout (binding = 0) readonly buffer bottom_blob { rmv_input bottom_blob_data[]; };
 #endif
 layout (binding = 1) writeonly buffer top_blob { sfp top_blob_data[]; };
 
@@ -58,7 +58,7 @@ top_blob_data[gz * p.outcstep + gy * p.outw + gx] = sfp(v * norm_val);
 #else
 int v_offset = gz * p.cstep + gy * p.w + gx;
 
-float v = bottom_blob_data[v_offset];
+float v = float(bottom_blob_data[v_offset]);
 top_blob_data[gz * p.outcstep + gy * p.outw + gx] = sfp(v);
 #endif
 }

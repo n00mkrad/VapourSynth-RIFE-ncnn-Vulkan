@@ -110,7 +110,7 @@ class RIFE
 public:
     RIFE(int gpuid, float flow_scale = 1.f, int num_threads = 1, bool rife_v2 = false, bool rife_v4 = false,
          int padding = 32, FlowResizeMode flow_resize_mode = FlowResizeMode::Auto, bool disable_vulkan_fp16 = false,
-         bool enable_gpu_mv_full = false);
+         bool enable_gpu_mv_full = false, bool fp16_upload = false);
     ~RIFE();
     bool select_two_stage_flow();
 
@@ -198,6 +198,7 @@ private:
     bool rife_v4;
     bool disable_vulkan_fp16;
     bool enable_gpu_mv_full;
+    bool fp16_upload;
     int padding;
     std::string flow_blob_name;
     std::unique_ptr<ncnn::VkBlobAllocator> gpu_input_cache_allocator;

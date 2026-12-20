@@ -23,7 +23,7 @@
 DEFINE_LAYER_CREATOR(Warp)
 
 RIFE::RIFE(int gpuid, float _flow_scale, int _num_threads, bool _rife_v2, bool _rife_v4, int _padding,
-           FlowResizeMode _flow_resize_mode, bool _disable_vulkan_fp16, bool _enable_gpu_mv_full)
+           FlowResizeMode _flow_resize_mode, bool _disable_vulkan_fp16, bool _enable_gpu_mv_full, bool _fp16_upload)
 {
     vkdev = gpuid == -1 ? 0 : ncnn::get_gpu_device(gpuid);
 
@@ -46,6 +46,7 @@ RIFE::RIFE(int gpuid, float _flow_scale, int _num_threads, bool _rife_v2, bool _
     rife_v4 = _rife_v4;
     disable_vulkan_fp16 = _disable_vulkan_fp16;
     enable_gpu_mv_full = _enable_gpu_mv_full;
+    fp16_upload = _fp16_upload;
     padding = _padding;
     flow_blob_name = "flow";
     if (vkdev && enable_gpu_mv_full)
@@ -345,6 +346,12 @@ int RIFE::load(const std::string& modeldir)
     // initialize preprocess pipeline
     if (vkdev)
     {
+        // The raw RGB buffers and the network tensors can use different storage types.
+        const auto compile_input_shader = [&](const char* source, std::vector<uint32_t>& spirv) {
+            std::string shader(source);
+            shader.insert(shader.find('\n') + 1, fp16_upload ? "#define rmv_input float16_t\n" : "#define rmv_input float\n");
+            compile_spirv_module(shader.c_str(), static_cast<int>(shader.size()), opt, spirv);
+        };
         std::vector<ncnn::vk_specialization_type> specializations(1);
 #if _WIN32
         specializations[0].i = 1;
@@ -358,7 +365,7 @@ int RIFE::load(const std::string& modeldir)
             {
                 ncnn::MutexLockGuard guard(lock);
                 if (spirv.empty())
-                    compile_spirv_module(rife_preproc_comp_data, static_cast<int>(sizeof(rife_preproc_comp_data) - 1), opt, spirv);
+                    compile_input_shader(rife_preproc_comp_data, spirv);
             }
 
             rife_preproc = new ncnn::Pipeline(vkdev);
@@ -388,7 +395,7 @@ int RIFE::load(const std::string& modeldir)
             {
                 ncnn::MutexLockGuard guard(lock);
                 if (spirv.empty())
-                    compile_spirv_module(rife_mv_full_comp_data, static_cast<int>(sizeof(rife_mv_full_comp_data) - 1), opt, spirv);
+                    compile_input_shader(rife_mv_full_comp_data, spirv);
             }
 
             rife_mv_full = new ncnn::Pipeline(vkdev);
@@ -938,6 +945,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
     const auto w_padded = (w + padding - 1) / padding * padding;
     const auto h_padded = (h + padding - 1) / padding * padding;
     const auto in_out_tile_elemsize = opt.use_fp16_storage ? 2u : 4u;
+    const auto upload_elemsize = fp16_upload ? sizeof(uint16_t) : sizeof(float);
 
     ncnn::Mat in0;
     ncnn::Mat in1;
@@ -954,7 +962,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
                    packed.h == h &&
                    packed.c == channels &&
                    packed.elempack == 1 &&
-                   packed.elemsize == sizeof(float);
+                   packed.elemsize == upload_elemsize;
         };
         if (!packed_valid(*src0_packed) || !packed_valid(*src1_packed))
             return -1;
@@ -969,6 +977,8 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
     }
     else
     {
+        if (fp16_upload)
+            return -1;
         in0.create(w, h, channels, sizeof(float), 1);
         in1.create(w, h, channels, sizeof(float), 1);
         auto* in0_r = static_cast<float*>(in0.channel(0));
@@ -1081,40 +1091,26 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
     ncnn::VkMat in0_gpu_padded;
     ncnn::VkMat in1_gpu_padded;
     const auto preproc_record_start_ns = collect_perf ? monotonic_now_ns() : 0;
-    {
-        in0_gpu_padded.create(w_padded, h_padded, 3, in_out_tile_elemsize, 1, blob_vkallocator);
-
-        std::vector<ncnn::VkMat> bindings(2);
-        bindings[0] = in0_gpu;
-        bindings[1] = in0_gpu_padded;
-
+    const auto prepare_input = [&](const ncnn::VkMat& input, ncnn::VkMat& padded) {
+        // An aligned FP16 upload already has the network's input layout.
+        if (fp16_upload && input.w == w_padded && input.h == h_padded && input.elemsize == in_out_tile_elemsize)
+        {
+            padded = input;
+            return;
+        }
+        padded.create(w_padded, h_padded, 3, in_out_tile_elemsize, 1, blob_vkallocator);
+        std::vector<ncnn::VkMat> bindings{ input, padded };
         std::vector<ncnn::vk_constant_type> constants(6);
-        constants[0].i = in0_gpu.w;
-        constants[1].i = in0_gpu.h;
-        constants[2].i = in0_gpu.cstep;
-        constants[3].i = in0_gpu_padded.w;
-        constants[4].i = in0_gpu_padded.h;
-        constants[5].i = in0_gpu_padded.cstep;
-
-        cmd.record_pipeline(rife_preproc, bindings, constants, in0_gpu_padded);
-    }
-    {
-        in1_gpu_padded.create(w_padded, h_padded, 3, in_out_tile_elemsize, 1, blob_vkallocator);
-
-        std::vector<ncnn::VkMat> bindings(2);
-        bindings[0] = in1_gpu;
-        bindings[1] = in1_gpu_padded;
-
-        std::vector<ncnn::vk_constant_type> constants(6);
-        constants[0].i = in1_gpu.w;
-        constants[1].i = in1_gpu.h;
-        constants[2].i = in1_gpu.cstep;
-        constants[3].i = in1_gpu_padded.w;
-        constants[4].i = in1_gpu_padded.h;
-        constants[5].i = in1_gpu_padded.cstep;
-
-        cmd.record_pipeline(rife_preproc, bindings, constants, in1_gpu_padded);
-    }
+        constants[0].i = input.w;
+        constants[1].i = input.h;
+        constants[2].i = static_cast<int>(input.cstep);
+        constants[3].i = padded.w;
+        constants[4].i = padded.h;
+        constants[5].i = static_cast<int>(padded.cstep);
+        cmd.record_pipeline(rife_preproc, bindings, constants, padded);
+    };
+    prepare_input(in0_gpu, in0_gpu_padded);
+    prepare_input(in1_gpu, in1_gpu_padded);
     record_gpu_timestamp(2);
     if (collect_perf)
         perf->preprocRecordNs += monotonic_now_ns() - preproc_record_start_ns;
@@ -1266,7 +1262,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         const ncnn::VkMat& sad_in1_gpu_ref = use_separate_sad_input ? sad_in1_gpu : in1_gpu;
         if (sad_in0_gpu_ref.w != w || sad_in0_gpu_ref.h != h || sad_in1_gpu_ref.w != w || sad_in1_gpu_ref.h != h ||
             sad_in0_gpu_ref.c < 3 || sad_in1_gpu_ref.c < 3 || sad_in0_gpu_ref.elempack != 1 || sad_in1_gpu_ref.elempack != 1 ||
-            sad_in0_gpu_ref.elemsize != sizeof(float) || sad_in1_gpu_ref.elemsize != sizeof(float))
+            sad_in0_gpu_ref.elemsize != upload_elemsize || sad_in1_gpu_ref.elemsize != upload_elemsize)
             return -1;
 
         const auto vector_record_start_ns = collect_perf ? monotonic_now_ns() : 0;
