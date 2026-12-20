@@ -286,7 +286,9 @@ int RIFE::load(const std::string& modeldir)
     opt.use_vulkan_compute = vkdev ? true : false;
     // Avoid newer NCNN Vulkan paths that lose the device under concurrent RIFE streams.
     opt.use_subgroup_ops = false;
+#if !defined(RIFEMV_STABLE_NCNN)
     opt.use_vulkan_auto_submit = false;
+#endif
     opt.use_fp16_packed = vkdev && !disable_vulkan_fp16;
     opt.use_fp16_storage = vkdev && !disable_vulkan_fp16;
     opt.use_fp16_arithmetic = false;
@@ -873,17 +875,27 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
     const auto setup_start_ns = collect_perf ? monotonic_now_ns() : 0;
     const int channels = 3;
 
-    ncnn::VkAllocator* blob_vkallocator = vkdev->acquire_blob_allocator();
-    ncnn::VkAllocator* staging_vkallocator = vkdev->acquire_staging_allocator();
-    const auto finish = [&](const int status) {
-        const auto cleanup_start_ns = collect_perf ? monotonic_now_ns() : 0;
-        vkdev->reclaim_blob_allocator(blob_vkallocator);
-        vkdev->reclaim_staging_allocator(staging_vkallocator);
-        if (collect_perf)
-            perf->cleanupNs += monotonic_now_ns() - cleanup_start_ns;
+    // Keep both allocators out of the shared pool until all local VkMat and VkCompute destructors have run.
+    struct AllocatorLease final {
+        const ncnn::VulkanDevice* device;
+        FlowPerfBreakdown* perf;
+        ncnn::VkAllocator* blob;
+        ncnn::VkAllocator* staging{};
 
-        return status;
+        ~AllocatorLease()
+        {
+            const auto cleanup_start_ns = perf ? monotonic_now_ns() : 0;
+            device->reclaim_blob_allocator(blob);
+            if (staging)
+                device->reclaim_staging_allocator(staging);
+            if (perf)
+                perf->cleanupNs += monotonic_now_ns() - cleanup_start_ns;
+        }
     };
+    AllocatorLease allocators{ vkdev, perf, vkdev->acquire_blob_allocator() };
+    allocators.staging = vkdev->acquire_staging_allocator();
+    auto* const blob_vkallocator = allocators.blob;
+    auto* const staging_vkallocator = allocators.staging;
 
     ncnn::Option opt = flownet.opt;
     opt.blob_vkallocator = blob_vkallocator;
@@ -912,13 +924,13 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
                    packed.elemsize == sizeof(float);
         };
         if (!packed_valid(*src0_packed) || !packed_valid(*src1_packed))
-            return finish(-1);
+            return -1;
         if ((sad_src0_packed || sad_src1_packed) &&
             (!sad_src0_packed || !sad_src1_packed ||
              !packed_valid(*sad_src0_packed) || !packed_valid(*sad_src1_packed)))
-            return finish(-1);
+            return -1;
         if (opt.use_int8_storage)
-            return finish(-1);
+            return -1;
         in0 = *src0_packed;
         in1 = *src1_packed;
     }
@@ -955,12 +967,16 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         perf->cpuPrepNs += monotonic_now_ns() - cpu_prep_start_ns;
 
     ncnn::VkCompute cmd(vkdev);
+#if defined(RIFEMV_STABLE_NCNN)
+    const auto record_gpu_timestamp = [](const uint32_t) {};
+#else
     constexpr uint32_t gpu_timestamp_count = 7;
     const bool collect_gpu_perf = collect_perf && cmd.create_query_pool(gpu_timestamp_count) == 0;
     const auto record_gpu_timestamp = [&](const uint32_t query) {
         if (collect_gpu_perf)
             cmd.record_write_timestamp(query);
     };
+#endif
     const auto command_record_start_ns = collect_perf ? monotonic_now_ns() : 0;
 
     struct PendingGpuInputCacheEntry final {
@@ -1102,7 +1118,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
             {
                 if (collect_perf)
                     perf->inferenceRecordNs += monotonic_now_ns() - inference_record_start_ns;
-                return finish(-1);
+                return -1;
             }
         }
         else if (use_flow_scale)
@@ -1158,33 +1174,33 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
     }
 
     if (!used_gpu_resize && require_gpu_resize)
-        return finish(-1);
+        return -1;
     record_gpu_timestamp(4);
 
     const auto reduced_output = reduce_config != nullptr;
     const auto vector_output = vector_config != nullptr;
     if (reduced_output && vector_output)
-        return finish(-1);
+        return -1;
 
     if (reduced_output)
     {
         if (!rife_mv_reduce || !reduced_flow_out || reduce_config->blockCountX <= 0 || reduce_config->blockCountY <= 0)
-            return finish(-1);
+            return -1;
         if (flow_readback_source.w < w || flow_readback_source.h < h || flow_readback_source.elempack != 4)
-            return finish(-1);
+            return -1;
 
         const auto reduce_record_start_ns = collect_perf ? monotonic_now_ns() : 0;
         const auto block_count = reduce_config->blockCountX * reduce_config->blockCountY;
         ncnn::VkMat reduced_flow_gpu;
         reduced_flow_gpu.create(block_count, sizeof(RIFEReducedFlowBlock), 4, blob_vkallocator);
         if (reduced_flow_gpu.empty())
-            return finish(-1);
+            return -1;
 
         std::vector<ncnn::VkMat> bindings(2);
         bindings[0] = flow_readback_source;
         bindings[1] = reduced_flow_gpu;
 
-        std::vector<ncnn::vk_constant_type> constants(12);
+        std::vector<ncnn::vk_constant_type> constants(10);
         constants[0].i = flow_readback_source.w;
         constants[1].i = w;
         constants[2].i = h;
@@ -1194,9 +1210,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         constants[6].i = reduce_config->internalBlockSizeY;
         constants[7].i = reduce_config->internalStepX;
         constants[8].i = reduce_config->internalStepY;
-        constants[9].i = reduce_config->internalHPadding;
-        constants[10].i = reduce_config->internalVPadding;
-        constants[11].i = reduce_config->blockReduce;
+        constants[9].i = reduce_config->blockReduce;
 
         cmd.record_pipeline(rife_mv_reduce, bindings, constants, reduced_flow_gpu);
         flow_readback_source = reduced_flow_gpu;
@@ -1209,16 +1223,16 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         const auto packed_vector_output = packed_vectors_out != nullptr;
         if (!rife_mv_full || (!vectors_out && !packed_vectors_out) || (vectors_out && packed_vectors_out) ||
             vector_config->blockCountX <= 0 || vector_config->blockCountY <= 0)
-            return finish(-1);
+            return -1;
         if (flow_readback_source.w < w || flow_readback_source.h < h || flow_readback_source.elempack != 4)
-            return finish(-1);
+            return -1;
         const auto use_separate_sad_input = sad_src0_packed && sad_src1_packed;
         const ncnn::VkMat& sad_in0_gpu_ref = use_separate_sad_input ? sad_in0_gpu : in0_gpu;
         const ncnn::VkMat& sad_in1_gpu_ref = use_separate_sad_input ? sad_in1_gpu : in1_gpu;
         if (sad_in0_gpu_ref.w != w || sad_in0_gpu_ref.h != h || sad_in1_gpu_ref.w != w || sad_in1_gpu_ref.h != h ||
             sad_in0_gpu_ref.c < 3 || sad_in1_gpu_ref.c < 3 || sad_in0_gpu_ref.elempack != 1 || sad_in1_gpu_ref.elempack != 1 ||
             sad_in0_gpu_ref.elemsize != sizeof(float) || sad_in1_gpu_ref.elemsize != sizeof(float))
-            return finish(-1);
+            return -1;
 
         const auto vector_record_start_ns = collect_perf ? monotonic_now_ns() : 0;
         const auto block_count = vector_config->blockCountX * vector_config->blockCountY;
@@ -1227,7 +1241,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         ncnn::VkMat vectors_gpu;
         vectors_gpu.create(block_count * 2, output_elemsize, output_elempack, blob_vkallocator);
         if (vectors_gpu.empty())
-            return finish(-1);
+            return -1;
 
         std::vector<ncnn::VkMat> bindings(4);
         bindings[0] = flow_readback_source;
@@ -1235,7 +1249,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         bindings[2] = sad_in1_gpu_ref;
         bindings[3] = vectors_gpu;
 
-        std::vector<ncnn::vk_constant_type> constants(32);
+        std::vector<ncnn::vk_constant_type> constants(29);
         constants[0].i = flow_readback_source.w;
         constants[1].i = w;
         constants[2].i = h;
@@ -1254,23 +1268,20 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         constants[15].i = vector_config->internalBlockSizeY;
         constants[16].i = vector_config->internalStepX;
         constants[17].i = vector_config->internalStepY;
-        constants[18].i = vector_config->internalHPadding;
-        constants[19].i = vector_config->internalVPadding;
-        constants[20].i = vector_config->pel;
-        constants[21].i = vector_config->blockReduce;
-        constants[22].i = vector_config->useChroma;
-        constants[23].i = output_elempack;
-        constants[24].f = vector_config->motionScaleX;
-        constants[25].f = vector_config->motionScaleY;
-        constants[26].f = static_cast<float>((1ULL << vector_config->bits) - 1ULL);
-        constants[27].i = vector_config->weightedSad;
-        constants[28].f = vector_config->sadY;
-        constants[29].f = vector_config->sadUV;
-        constants[30].f = 0.0f;
-        constants[31].f = 0.0f;
+        constants[18].i = vector_config->pel;
+        constants[19].i = vector_config->blockReduce;
+        constants[20].i = vector_config->useChroma;
+        constants[21].i = output_elempack;
+        constants[22].f = vector_config->motionScaleX;
+        constants[23].f = vector_config->motionScaleY;
+        constants[24].f = static_cast<float>((1ULL << vector_config->bits) - 1ULL);
+        constants[25].i = vector_config->weightedSad;
+        constants[26].f = vector_config->sadY;
+        constants[27].f = vector_config->sadUV;
+        constants[28].i = vector_config->candidates;
 
         ncnn::Mat vector_dispatcher(block_count, static_cast<void*>(nullptr));
-        cmd.record_pipeline(rife_mv_full, bindings, constants, vector_dispatcher);
+        cmd.record_pipeline(rife_mv_full, bindings, std::vector<ncnn::VkImageMat>{}, constants, vector_dispatcher);
         flow_readback_source = vectors_gpu;
         if (collect_perf)
             perf->flowVectorRecordNs += monotonic_now_ns() - vector_record_start_ns;
@@ -1285,7 +1296,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
     if (collect_perf)
         perf->readbackRecordNs += monotonic_now_ns() - readback_record_start_ns;
     if (flow_staging.empty())
-        return finish(-1);
+        return -1;
     if (collect_perf)
         perf->readbackBytes += static_cast<int64_t>(flow_staging.total() * flow_staging.elemsize);
     if (collect_perf)
@@ -1295,7 +1306,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
 
     const auto submit_wait_start_ns = collect_perf ? monotonic_now_ns() : 0;
     if (cmd.submit_and_wait() != 0)
-        return finish(-1);
+        return -1;
     if (collect_perf)
         perf->submitWaitNs += monotonic_now_ns() - submit_wait_start_ns;
     if (use_gpu_input_cache && !pending_gpu_input_cache_entries.empty())
@@ -1323,6 +1334,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
             gpu_input_cache.erase(oldest);
         }
     }
+#if !defined(RIFEMV_STABLE_NCNN)
     if (collect_gpu_perf)
     {
         std::vector<uint64_t> timestamps(gpu_timestamp_count);
@@ -1345,22 +1357,23 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
             perf->gpuTotalNs += timestamp_delta_ns(0, 6);
         }
     }
+#endif
 
     if (!flow_staging.allocator || !flow_staging.data || !flow_staging.mapped_ptr())
-        return finish(-1);
+        return -1;
     flow_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
     flow_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
 
     const auto readback_invalidate_start_ns = collect_perf ? monotonic_now_ns() : 0;
     if (flow_staging.allocator->invalidate(flow_staging.data) != 0)
-        return finish(-1);
+        return -1;
     if (collect_perf)
         perf->readbackInvalidateNs += monotonic_now_ns() - readback_invalidate_start_ns;
 
     const auto readback_map_start_ns = collect_perf ? monotonic_now_ns() : 0;
     const auto flow_cpu = flow_staging.mapped();
     if (flow_cpu.empty())
-        return finish(-1);
+        return -1;
     if (collect_perf)
         perf->readbackMapNs += monotonic_now_ns() - readback_map_start_ns;
 
@@ -1394,7 +1407,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         ncnn::Mat flow_cpu_unpacked;
         const auto unpack_start_ns = collect_perf ? monotonic_now_ns() : 0;
         if (unpack_flow_channels(flow_cpu, flow_cpu_unpacked) != 0)
-            return finish(-1);
+            return -1;
         if (collect_perf)
             perf->unpackNs += monotonic_now_ns() - unpack_start_ns;
 
@@ -1408,10 +1421,7 @@ int RIFE::process_flow_internal(const float* src0R, const float* src0G, const fl
         else
             export_status = -1;
     }
-    if (export_status != 0)
-        return finish(-1);
-
-    return finish(0);
+    return export_status == 0 ? 0 : -1;
 }
 
 int RIFE::process_flow(const float* src0R, const float* src0G, const float* src0B,

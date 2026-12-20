@@ -39,7 +39,13 @@ endif
 
 message(install_dir)
 
+ncnn_variant = get_option('ncnn_variant')
+stable_ncnn = ncnn_variant == 'stable'
+
 if get_option('use_system_ncnn')
+  if stable_ncnn
+    error('The stable variant requires the bundled ncnn_stable subproject')
+  endif
   deps += dependency('ncnn', method: 'cmake')
 else
   cmake = import('cmake')
@@ -140,7 +146,9 @@ else
   opt_var.add_cmake_defines({'WITH_LAYER_gemm': true})
   opt_var.add_cmake_defines({'WITH_LAYER_groupnorm': false})
   opt_var.add_cmake_defines({'WITH_LAYER_layernorm': false})
-  opt_var.add_cmake_defines({'WITH_LAYER_rmsnorm': false})
+  if not stable_ncnn
+    opt_var.add_cmake_defines({'WITH_LAYER_rmsnorm': false})
+  endif
   opt_var.add_cmake_defines({'WITH_LAYER_softplus': false})
   opt_var.add_cmake_defines({'WITH_LAYER_gru': false})
   opt_var.add_cmake_defines({'WITH_LAYER_multiheadattention': false})
@@ -174,7 +182,7 @@ else
 
   opt_var.set_install(false)
 
-  sub_proj = cmake.subproject('ncnn', options: opt_var)
+  sub_proj = cmake.subproject(stable_ncnn ? 'ncnn_stable' : 'ncnn', options: opt_var)
 
   deps += sub_proj.dependency('GenericCodeGen')
   deps += sub_proj.dependency('glslang')
@@ -201,8 +209,12 @@ if host_machine.cpu_family().startswith('x86') and gcc_syntax
   add_project_arguments('-mfpmath=sse', '-msse2', language: 'cpp')
 endif
 
-shared_module('rife', sources,
+plugin_name = stable_ncnn ? 'rifemv_stable' : 'rifemv'
+plugin_cpp_args = stable_ncnn ? ['-DRIFEMV_STABLE_NCNN=1'] : []
+
+shared_module(plugin_name, sources,
   dependencies: deps,
+  cpp_args: plugin_cpp_args,
   install: true,
   install_dir: install_dir,
   gnu_symbol_visibility: 'hidden'

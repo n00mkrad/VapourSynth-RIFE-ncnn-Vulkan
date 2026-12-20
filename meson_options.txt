@@ -3,3 +3,10 @@ option('use_system_ncnn',
   value: false,
   description: 'build with system libncnn'
 )
+
+option('ncnn_variant',
+  type: 'combo',
+  choices: ['current', 'stable'],
+  value: 'current',
+  description: 'select the bundled ncnn source and plugin identity'
+)

@@ -20,8 +20,6 @@ int block_size_y;
 int step_x;
 
 int step_y;
-int pad_x;
-int pad_y;
 int reduce_mode;
 } p;
 
@@ -46,8 +44,8 @@ return;
 
 int by = block_index / p.blk_x;
 int bx = block_index - by * p.blk_x;
-int block_x = bx * p.step_x - p.pad_x;
-int block_y = by * p.step_y - p.pad_y;
+int block_x = bx * p.step_x;
+int block_y = by * p.step_y;
 
 if (p.reduce_mode == 0)
 {

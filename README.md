@@ -34,7 +34,12 @@ Requires `Vulkan SDK`.
 
 ```
 git submodule update --init --recursive --depth 1
-meson build
-ninja -C build
-ninja -C build install
+build_rmv.bat
 ```
+
+The build script configures and compiles both NCNN variants:
+
+- `build\rifemv.dll` uses the patched current NCNN commit and registers the `rmv` namespace.
+- `build_stable\rifemv_stable.dll` uses the original pinned NCNN commit and registers the `rmv_stable` namespace.
+
+The two build directories retain independent Meson, CMake, and compiler caches. Both DLLs can be loaded at the same time. The current NCNN gitlink points to a local patch commit and cannot be initialized on another machine until that commit is pushed to an accessible NCNN fork.

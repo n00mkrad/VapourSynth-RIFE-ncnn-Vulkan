@@ -39,6 +39,18 @@
 
 using namespace std::literals;
 
+#if defined(RIFEMV_STABLE_NCNN)
+static constexpr char pluginIdentifier[] = "com.nmkd.rmv.stable";
+static constexpr char pluginNamespace[] = "rmv_stable";
+static constexpr char pluginDescription[] = "RIFE motion-vector export plugin for MVTools workflows using stable NCNN";
+static constexpr bool gpuTimestampsAvailable = false;
+#else
+static constexpr char pluginIdentifier[] = "com.nmkd.rmv";
+static constexpr char pluginNamespace[] = "rmv";
+static constexpr char pluginDescription[] = "RIFE motion-vector export plugin for MVTools workflows";
+static constexpr bool gpuTimestampsAvailable = true;
+#endif
+
 static std::atomic<int> numGPUInstances{ 0 };
 
 struct MotionVectorPerfStats final {
@@ -161,6 +173,7 @@ struct SharedMotionVectorLumaCacheKeyHash final {
 
 struct SharedMotionVectorPackedCacheKey final {
     uintptr_t sourceIdentity;
+    size_t maxEntries;
     int inferenceWidth;
     int inferenceHeight;
     bool convertedFromYUV;
@@ -169,6 +182,7 @@ struct SharedMotionVectorPackedCacheKey final {
 
     bool operator==(const SharedMotionVectorPackedCacheKey& other) const noexcept {
         return sourceIdentity == other.sourceIdentity &&
+               maxEntries == other.maxEntries &&
                inferenceWidth == other.inferenceWidth &&
                inferenceHeight == other.inferenceHeight &&
                convertedFromYUV == other.convertedFromYUV &&
@@ -180,6 +194,7 @@ struct SharedMotionVectorPackedCacheKey final {
 struct SharedMotionVectorPackedCacheKeyHash final {
     size_t operator()(const SharedMotionVectorPackedCacheKey& key) const noexcept {
         size_t hash = std::hash<uintptr_t>{}(key.sourceIdentity);
+        hash ^= std::hash<size_t>{}(key.maxEntries) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         hash ^= std::hash<int>{}(key.inferenceWidth) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         hash ^= std::hash<int>{}(key.inferenceHeight) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         hash ^= std::hash<bool>{}(key.convertedFromYUV) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
@@ -258,6 +273,7 @@ struct MotionVectorFrameStatsKeys final {
 struct MotionVectorConfig final {
     bool useChroma;
     bool weightedSad;
+    int candidates;
     int blockSizeX;
     int blockSizeY;
     int overlapX;
@@ -275,8 +291,6 @@ struct MotionVectorConfig final {
     int bits;
     int hPadding;
     int vPadding;
-    int internalHPadding;
-    int internalVPadding;
     int blkX;
     int blkY;
     int inferenceWidth;
@@ -302,8 +316,6 @@ struct MotionVectorInternalGeometry final {
     int internalOverlapY;
     int internalStepX;
     int internalStepY;
-    int internalHPadding;
-    int internalVPadding;
 };
 
 struct MotionVectorColorConversionOptions final {
@@ -418,7 +430,7 @@ static void printMotionVectorPerfSummary(const MotionVectorPerfStats& stats, con
     const auto rifeProcessUnaccountedNs = rifeProcessWallNs - rifeProcessAccountedNs;
 
     std::cerr << std::fixed << std::setprecision(3);
-    std::cerr << "[rmv] perf_stats summary (" << label << ")\n";
+    std::cerr << '[' << pluginNamespace << "] perf_stats summary (" << label << ")\n";
     std::cerr << "  pair_frames=" << pairFrames
               << " pair_total_ms=" << nsToMs(pairTotalNs)
               << " pair_avg_ms=" << (pairFrames > 0 ? nsToMs(pairTotalNs) / pairFrames : 0.0) << '\n';
@@ -450,25 +462,36 @@ static void printMotionVectorPerfSummary(const MotionVectorPerfStats& stats, con
               << " flow_readback_avg_mib=" << (flowCalls > 0 ? bytesToMiB(flowReadbackBytes) / flowCalls : 0.0)
               << " flow_readback_invalidate_ms=" << nsToMs(flowReadbackInvalidateNs)
               << " flow_readback_map_ms=" << nsToMs(flowReadbackMapNs) << '\n';
-    std::cerr << "  gpu_total_ms=" << nsToMs(gpuTotalNs)
-              << " gpu_upload_ms=" << nsToMs(gpuUploadNs)
-              << " gpu_preproc_ms=" << nsToMs(gpuPreprocNs)
-              << " gpu_inference_ms=" << nsToMs(gpuInferenceNs)
-              << " gpu_flow_resize_ms=" << nsToMs(gpuFlowResizeNs)
-              << " gpu_flow_reduce_ms=" << nsToMs(gpuFlowReduceNs)
-              << " gpu_flow_vector_ms=" << nsToMs(gpuFlowVectorNs)
-              << " gpu_readback_ms=" << nsToMs(gpuReadbackNs) << '\n';
-    std::cerr << "  gpu_total_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuTotalNs) / flowCalls : 0.0)
-              << " gpu_upload_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuUploadNs) / flowCalls : 0.0)
-              << " gpu_preproc_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuPreprocNs) / flowCalls : 0.0)
-              << " gpu_inference_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuInferenceNs) / flowCalls : 0.0)
-              << " gpu_flow_resize_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuFlowResizeNs) / flowCalls : 0.0)
-              << " gpu_flow_reduce_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuFlowReduceNs) / flowCalls : 0.0)
-              << " gpu_flow_vector_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuFlowVectorNs) / flowCalls : 0.0)
-              << " gpu_readback_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuReadbackNs) / flowCalls : 0.0)
-              << " gpu_input_cache_hits=" << gpuInputCacheHitCount
-              << " gpu_input_cache_misses=" << gpuInputCacheMissCount
-              << " gpu_input_cache_wait_ms=" << nsToMs(gpuInputCacheWaitNs) << '\n';
+    if constexpr (gpuTimestampsAvailable)
+    {
+        std::cerr << "  gpu_timestamps_available=true"
+                  << " gpu_total_ms=" << nsToMs(gpuTotalNs)
+                  << " gpu_upload_ms=" << nsToMs(gpuUploadNs)
+                  << " gpu_preproc_ms=" << nsToMs(gpuPreprocNs)
+                  << " gpu_inference_ms=" << nsToMs(gpuInferenceNs)
+                  << " gpu_flow_resize_ms=" << nsToMs(gpuFlowResizeNs)
+                  << " gpu_flow_reduce_ms=" << nsToMs(gpuFlowReduceNs)
+                  << " gpu_flow_vector_ms=" << nsToMs(gpuFlowVectorNs)
+                  << " gpu_readback_ms=" << nsToMs(gpuReadbackNs) << '\n';
+        std::cerr << "  gpu_total_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuTotalNs) / flowCalls : 0.0)
+                  << " gpu_upload_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuUploadNs) / flowCalls : 0.0)
+                  << " gpu_preproc_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuPreprocNs) / flowCalls : 0.0)
+                  << " gpu_inference_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuInferenceNs) / flowCalls : 0.0)
+                  << " gpu_flow_resize_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuFlowResizeNs) / flowCalls : 0.0)
+                  << " gpu_flow_reduce_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuFlowReduceNs) / flowCalls : 0.0)
+                  << " gpu_flow_vector_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuFlowVectorNs) / flowCalls : 0.0)
+                  << " gpu_readback_avg_ms=" << (flowCalls > 0 ? nsToMs(gpuReadbackNs) / flowCalls : 0.0)
+                  << " gpu_input_cache_hits=" << gpuInputCacheHitCount
+                  << " gpu_input_cache_misses=" << gpuInputCacheMissCount
+                  << " gpu_input_cache_wait_ms=" << nsToMs(gpuInputCacheWaitNs) << '\n';
+    }
+    else
+    {
+        std::cerr << "  gpu_timestamps_available=false"
+                  << " gpu_input_cache_hits=" << gpuInputCacheHitCount
+                  << " gpu_input_cache_misses=" << gpuInputCacheMissCount
+                  << " gpu_input_cache_wait_ms=" << nsToMs(gpuInputCacheWaitNs) << '\n';
+    }
     std::cerr << "  flow_setup_avg_ms=" << (flowCalls > 0 ? nsToMs(flowSetupNs) / flowCalls : 0.0)
               << " flow_cpu_prep_avg_ms=" << (flowCalls > 0 ? nsToMs(flowCpuPrepNs) / flowCalls : 0.0)
               << " flow_record_avg_ms=" << (flowCalls > 0 ? nsToMs(flowCommandRecordNs) / flowCalls : 0.0)
@@ -590,7 +613,7 @@ static void printMotionVectorInvocation(const char* const functionName, const in
                                         const bool includeDelta) {
     std::ostringstream message;
     message << std::boolalpha
-            << "[rmv] " << functionName << " parameters: gpu_id=" << gpuId
+            << '[' << pluginNamespace << "] " << functionName << " parameters: gpu_id=" << gpuId
             << " gpu_thread=" << gpuThread
             << " shared_flow_inflight=" << sharedFlowInFlight
             << " shared_luma_cache=" << sharedLumaCache
@@ -618,6 +641,7 @@ static void printMotionVectorInvocation(const char* const functionName, const in
             << " hpad=" << config.hPadding
             << " vpad=" << config.vPadding
             << " block_reduce=" << config.blockReduce
+            << " candidates=" << config.candidates
             << " chroma=" << config.useChroma
             << " weighted_sad=" << config.weightedSad
             << " sad_y=" << config.sadY
@@ -877,8 +901,7 @@ static std::shared_ptr<MotionVectorPackedCache> createMotionVectorPackedCache(co
     return cache;
 }
 
-static std::shared_ptr<MotionVectorPackedCache> acquireSharedPackedCache(const SharedMotionVectorPackedCacheKey& key,
-                                                                         const size_t maxEntries) {
+static std::shared_ptr<MotionVectorPackedCache> acquireSharedPackedCache(const SharedMotionVectorPackedCacheKey& key) {
     static std::mutex mutex;
     static std::unordered_map<SharedMotionVectorPackedCacheKey,
                               std::weak_ptr<MotionVectorPackedCache>,
@@ -891,7 +914,7 @@ static std::shared_ptr<MotionVectorPackedCache> acquireSharedPackedCache(const S
             return existing;
     }
 
-    auto created = createMotionVectorPackedCache(maxEntries);
+    auto created = createMotionVectorPackedCache(key.maxEntries);
     caches[key] = created;
     return created;
 }
@@ -1362,11 +1385,12 @@ static int processGpuPackedMotionVectorsWithSemaphores(const RIFE* const rife,
     return status;
 }
 
-static int computeBlockCount(const int size, const int blockSize, const int overlap, const int padding) noexcept {
-    const auto step = blockSize - overlap;
-    const auto paddedSize = size + padding * 2;
+static int computeBlockCount(const int size, const int blockSize, const int overlap) {
+    // MVTools places complete blocks on the visible image. Super padding only extends the reference area.
+    if (blockSize > size)
+        throw "block size must not exceed the corresponding clip dimension";
 
-    return std::max(1, (paddedSize - overlap + step - 1) / step);
+    return (size - overlap) / (blockSize - overlap);
 }
 
 static double rgbToLuma(const float r, const float g, const float b) noexcept {
@@ -1412,10 +1436,8 @@ static MotionVectorConfig createMotionVectorConfig(const VSVideoInfo& inputVi, c
     config.bits = bits;
     config.hPadding = hPadding;
     config.vPadding = vPadding;
-    config.internalHPadding = internalGeometry.internalHPadding;
-    config.internalVPadding = internalGeometry.internalVPadding;
-    config.blkX = computeBlockCount(inputVi.width, blockSizeX, overlapX, hPadding);
-    config.blkY = computeBlockCount(inputVi.height, blockSizeY, overlapY, vPadding);
+    config.blkX = computeBlockCount(inputVi.width, blockSizeX, overlapX);
+    config.blkY = computeBlockCount(inputVi.height, blockSizeY, overlapY);
     config.inferenceWidth = internalGeometry.inferenceWidth;
     config.inferenceHeight = internalGeometry.inferenceHeight;
     config.blockReduce = blockReduce;
@@ -1587,8 +1609,7 @@ static int scaleMotionVectorGeometryValue(const int value, const float scale) no
 static MotionVectorInternalGeometry createMotionVectorInternalGeometry(const int sourceWidth, const int sourceHeight,
                                                                       const int inferenceWidth, const int inferenceHeight,
                                                                       const int blockSizeX, const int blockSizeY,
-                                                                      const int overlapX, const int overlapY,
-                                                                      const int hPadding, const int vPadding) noexcept {
+                                                                      const int overlapX, const int overlapY) noexcept {
     MotionVectorInternalGeometry geometry{};
     const auto scaleX = static_cast<float>(inferenceWidth) / static_cast<float>(sourceWidth);
     const auto scaleY = static_cast<float>(inferenceHeight) / static_cast<float>(sourceHeight);
@@ -1604,8 +1625,6 @@ static MotionVectorInternalGeometry createMotionVectorInternalGeometry(const int
     geometry.internalOverlapY = std::clamp(scaleMotionVectorGeometryValue(overlapY, scaleY), 0, geometry.internalBlockSizeY - 1);
     geometry.internalStepX = std::max(1, geometry.internalBlockSizeX - geometry.internalOverlapX);
     geometry.internalStepY = std::max(1, geometry.internalBlockSizeY - geometry.internalOverlapY);
-    geometry.internalHPadding = std::max(0, scaleMotionVectorGeometryValue(hPadding, scaleX));
-    geometry.internalVPadding = std::max(0, scaleMotionVectorGeometryValue(vPadding, scaleY));
     return geometry;
 }
 
@@ -1638,8 +1657,8 @@ static void validateGpuFullMotionVectorBackend(const MotionVectorConfig& config,
 static void validateGpuFullPackedMotionVectorBackend(const MotionVectorConfig& config) {
     // Validate the complete clamped output range before the shader narrows vector components.
     const auto validateAxis = [&](const char* const axis, const int size, const int blockSize, const int step, const int padding, const int blockCount) {
-        const auto firstBlockCoord = -static_cast<int64_t>(padding);
-        const auto lastBlockCoord = static_cast<int64_t>(blockCount - 1) * step - padding;
+        constexpr int64_t firstBlockCoord = 0;
+        const auto lastBlockCoord = static_cast<int64_t>(blockCount - 1) * step;
         const auto componentMin = [&](const int64_t blockCoord) {
             return (-static_cast<int64_t>(padding) - blockCoord) * config.pel;
         };
@@ -1912,7 +1931,7 @@ static MotionVectorClipSet buildMotionVectorClipSet(VSNode* sourceNode, const VS
             clips.inferenceVi = *vsapi->getVideoInfo(clips.inferenceNode);
         }
 
-        if (sadSourceNode) {
+        if (sadSourceNode && sadSourceNode != sourceNode) {
             const auto sadSource = buildMotionVectorRGBSSourceClip(sadSourceNode, *sadSourceVi, conversionOptions, "sad_clip", core, vsapi);
             clips.sourceNode = sadSource.node;
             clips.sourceVi = sadSource.vi;
@@ -1953,8 +1972,6 @@ struct MotionVectorExportContext final {
     int bits;
     int hPadding;
     int vPadding;
-    int internalHPadding;
-    int internalVPadding;
     int blkX;
     int blkY;
     int blockReduce;
@@ -1973,6 +1990,7 @@ struct RIFEMVPairData final {
     std::shared_ptr<std::counting_semaphore<>> sharedFlowSemaphore;
     std::shared_ptr<MotionVectorLumaCache> lumaCache;
     std::shared_ptr<MotionVectorPackedCache> packedCache;
+    std::shared_ptr<MotionVectorPackedCache> sadPackedCache;
     MotionVectorExportBackend mvExportBackend{ MotionVectorExportBackend::Cpu };
     bool sadStats;
     bool motionStats;
@@ -2386,11 +2404,11 @@ static void buildMVToolsVectorBlob(const VSFrame* current, const VSFrame* refere
     const auto* flowYPlane = flow + (channelOffset + 1) * flowPlaneSize;
 
     for (auto by = 0; by < ctx.blkY; by++) {
-        const auto blockY = by * ctx.stepY - ctx.vPadding;
-        const auto internalBlockY = by * ctx.internalStepY - ctx.internalVPadding;
+        const auto blockY = by * ctx.stepY;
+        const auto internalBlockY = by * ctx.internalStepY;
         for (auto bx = 0; bx < ctx.blkX; bx++) {
-            const auto blockX = bx * ctx.stepX - ctx.hPadding;
-            const auto internalBlockX = bx * ctx.internalStepX - ctx.internalHPadding;
+            const auto blockX = bx * ctx.stepX;
+            const auto internalBlockX = bx * ctx.internalStepX;
             auto& vector = vectors[static_cast<size_t>(by) * ctx.blkX + bx];
             const auto flowX = reduceBlockFlow(flowXPlane, flowWidth, flowHeight, internalBlockX, internalBlockY, ctx);
             const auto flowY = reduceBlockFlow(flowYPlane, flowWidth, flowHeight, internalBlockX, internalBlockY, ctx);
@@ -2424,8 +2442,6 @@ static MotionVectorExportContext createMotionVectorExportContext(const MotionVec
     ctx.bits = config.bits;
     ctx.hPadding = config.hPadding;
     ctx.vPadding = config.vPadding;
-    ctx.internalHPadding = config.internalHPadding;
-    ctx.internalVPadding = config.internalVPadding;
     ctx.blkX = config.blkX;
     ctx.blkY = config.blkY;
     ctx.blockReduce = config.blockReduce;
@@ -2443,8 +2459,6 @@ static RIFEFlowReduceConfig createRIFEFlowReduceConfig(const MotionVectorConfig&
     reduceConfig.internalBlockSizeY = config.internalBlockSizeY;
     reduceConfig.internalStepX = config.internalStepX;
     reduceConfig.internalStepY = config.internalStepY;
-    reduceConfig.internalHPadding = config.internalHPadding;
-    reduceConfig.internalVPadding = config.internalVPadding;
     reduceConfig.blockReduce = config.blockReduce;
     return reduceConfig;
 }
@@ -2463,13 +2477,12 @@ static RIFEGpuMotionVectorConfig createRIFEGpuMotionVectorConfig(const MotionVec
     vectorConfig.internalBlockSizeY = config.internalBlockSizeY;
     vectorConfig.internalStepX = config.internalStepX;
     vectorConfig.internalStepY = config.internalStepY;
-    vectorConfig.internalHPadding = config.internalHPadding;
-    vectorConfig.internalVPadding = config.internalVPadding;
     vectorConfig.pel = config.pel;
     vectorConfig.blockReduce = config.blockReduce;
     vectorConfig.bits = config.bits;
     vectorConfig.useChroma = config.useChroma ? 1 : 0;
     vectorConfig.weightedSad = config.weightedSad ? 1 : 0;
+    vectorConfig.candidates = config.candidates;
     vectorConfig.motionScaleX = config.motionScaleX;
     vectorConfig.motionScaleY = config.motionScaleY;
     vectorConfig.sadY = config.sadY;
@@ -2535,11 +2548,11 @@ static void buildMotionVectorBlobsFromConfig(const VSFrame* current, const VSFra
     const auto* forwardFlowYPlane = flow + flowPlaneSize * 3;
 
     for (auto by = 0; by < backwardCtx.blkY; by++) {
-        const auto blockY = by * backwardCtx.stepY - backwardCtx.vPadding;
-        const auto internalBlockY = by * backwardCtx.internalStepY - backwardCtx.internalVPadding;
+        const auto blockY = by * backwardCtx.stepY;
+        const auto internalBlockY = by * backwardCtx.internalStepY;
         for (auto bx = 0; bx < backwardCtx.blkX; bx++) {
-            const auto blockX = bx * backwardCtx.stepX - backwardCtx.hPadding;
-            const auto internalBlockX = bx * backwardCtx.internalStepX - backwardCtx.internalHPadding;
+            const auto blockX = bx * backwardCtx.stepX;
+            const auto internalBlockX = bx * backwardCtx.internalStepX;
             const auto vectorIndex = static_cast<size_t>(by) * backwardCtx.blkX + bx;
             auto& backwardVector = backwardVectors[vectorIndex];
             auto& forwardVector = forwardVectors[vectorIndex];
@@ -2606,9 +2619,9 @@ static void buildMotionVectorBlobsFromReducedFlow(const VSFrame* current, const 
     const auto forwardSadContext = makeSADContext(reference, current, forwardCtx, vsapi, referenceLumaPtr, currentLumaPtr);
 
     for (auto by = 0; by < backwardCtx.blkY; by++) {
-        const auto blockY = by * backwardCtx.stepY - backwardCtx.vPadding;
+        const auto blockY = by * backwardCtx.stepY;
         for (auto bx = 0; bx < backwardCtx.blkX; bx++) {
-            const auto blockX = bx * backwardCtx.stepX - backwardCtx.hPadding;
+            const auto blockX = bx * backwardCtx.stepX;
             const auto vectorIndex = static_cast<size_t>(by) * backwardCtx.blkX + bx;
             const auto& reduced = reducedFlow[vectorIndex];
             auto& backwardVector = backwardVectors[vectorIndex];
@@ -2893,9 +2906,9 @@ static const VSFrame* VS_CC rifeMVPairGetFrame(int n, int activationReason, void
                     const auto sadPackedBuildStartNs = d->perfStats ? monotonicNowNs() : 0;
                     const auto sourceWidth = vsapi->getFrameWidth(currentSource, 0);
                     const auto sourceHeight = vsapi->getFrameHeight(currentSource, 0);
-                    currentSadPacked = getOrCreatePackedInferenceFrame(nullptr, currentSource, n, sourceWidth, sourceHeight,
+                    currentSadPacked = getOrCreatePackedInferenceFrame(d->sadPackedCache, currentSource, n, sourceWidth, sourceHeight,
                                                                        d->perfStats ? d->perf.get() : nullptr, vsapi);
-                    referenceSadPacked = getOrCreatePackedInferenceFrame(nullptr, referenceSource, n + delta, sourceWidth, sourceHeight,
+                    referenceSadPacked = getOrCreatePackedInferenceFrame(d->sadPackedCache, referenceSource, n + delta, sourceWidth, sourceHeight,
                                                                          d->perfStats ? d->perf.get() : nullptr, vsapi);
                     currentSadPackedPtr = currentSadPacked.get();
                     referenceSadPackedPtr = referenceSadPacked.get();
@@ -3248,6 +3261,13 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         if (err)
             mvBlockReduce = MVBlockReduceAverage;
         const auto mvUseChroma = !!vsapi->mapGetInt(in, "chroma", 0, &err);
+        auto mvCandidates = vsapi->mapGetIntSaturated(in, "candidates", 0, &err);
+        if (err)
+            mvCandidates = 1;
+        if (mvCandidates < 1 || mvCandidates > 3)
+            throw "candidates must be 1, 2 or 3";
+        if (mvCandidates > 1 && pairData->mvExportBackend != MotionVectorExportBackend::GpuFull && pairData->mvExportBackend != MotionVectorExportBackend::GpuFullPacked)
+            throw "multiple candidates require gpu_mode=2 or gpu_mode=3";
         const auto hasSadY = vsapi->mapNumElements(in, "sad_y") > 0;
         const auto hasSadUV = vsapi->mapNumElements(in, "sad_uv") > 0;
         const auto mvWeightedSad = hasSadY || hasSadUV;
@@ -3322,8 +3342,7 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         const auto mvInternalGeometry = createMotionVectorInternalGeometry(sourceVi.width, sourceVi.height,
                                                                            inferenceWidth, inferenceHeight,
                                                                            mvBlockSizeX, mvBlockSizeY,
-                                                                           mvOverlapX, mvOverlapY,
-                                                                           mvHPadding, mvVPadding);
+                                                                           mvOverlapX, mvOverlapY);
         const auto clipSet = buildMotionVectorClipSet(pairData->node, sourceVi,
                                                       hasSadClip ? sadInputNode : nullptr,
                                                       hasSadClip ? &sadInputVi : nullptr,
@@ -3339,6 +3358,7 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         pairData->mvConfig = createMotionVectorConfig(pairData->vi, metadataVi, mvInternalGeometry, mvUseChroma, mvBlockSizeX, mvBlockSizeY,
                                                       mvOverlapX, mvOverlapY, mvPel, mvDelta,
                                                       mvBits, mvHPadding, mvVPadding, mvBlockReduce, mvWeightedSad, mvSadY, mvSadUV);
+        pairData->mvConfig.candidates = mvCandidates;
         const auto useGpuFull = pairData->mvExportBackend == MotionVectorExportBackend::GpuFull;
         const auto useGpuFullPacked = pairData->mvExportBackend == MotionVectorExportBackend::GpuFullPacked;
         if (useGpuFull || useGpuFullPacked)
@@ -3369,19 +3389,26 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
         } else {
             pairData->lumaCache = createMotionVectorLumaCache(4);
         }
-        const auto packedCacheMaxEntries = computePackedCacheMaxEntries(clipSet.inferenceVi.width, clipSet.inferenceVi.height, packedCacheMiB);
-        if (sharedPackedCacheEnabled) {
+        // GPU-full inputs have equal dimensions. Split the budget when SAD uses a separate signal.
+        const auto separateSadCache = (useGpuFull || useGpuFullPacked) && !clipSet.sourceMatchesInference;
+        const auto totalEntries = computePackedCacheMaxEntries(clipSet.inferenceVi.width, clipSet.inferenceVi.height, packedCacheMiB);
+        const auto maxEntries = separateSadCache ? std::max<size_t>(2, totalEntries / 2) : totalEntries;
+        const auto acquirePackedCache = [&](const uintptr_t identity, const bool convertedFromYUV) {
+            if (!sharedPackedCacheEnabled)
+                return createMotionVectorPackedCache(maxEntries);
             SharedMotionVectorPackedCacheKey key{};
-            key.sourceIdentity = sharedPackedSourceIdentity;
+            key.sourceIdentity = identity;
+            key.maxEntries = maxEntries;
             key.inferenceWidth = clipSet.inferenceVi.width;
             key.inferenceHeight = clipSet.inferenceVi.height;
-            key.convertedFromYUV = clipSet.inferenceConvertedFromYUV;
-            if (clipSet.inferenceConvertedFromYUV)
+            key.convertedFromYUV = convertedFromYUV;
+            if (convertedFromYUV)
                 setMotionVectorConversionCacheKey(key, conversionOptions);
-            pairData->packedCache = acquireSharedPackedCache(key, packedCacheMaxEntries);
-        } else {
-            pairData->packedCache = createMotionVectorPackedCache(packedCacheMaxEntries);
-        }
+            return acquireSharedPackedCache(key);
+        };
+        pairData->packedCache = acquirePackedCache(sharedPackedSourceIdentity, clipSet.inferenceConvertedFromYUV);
+        if (separateSadCache)
+            pairData->sadPackedCache = acquirePackedCache(sharedLumaSourceIdentity, clipSet.sourceConvertedFromYUV);
         pairData->sadStats = mvSadStats;
         pairData->motionStats = mvMotionStats;
         pairData->perfStats = perfStats;
@@ -3462,7 +3489,7 @@ static void VS_CC rifeMVCreate(const VSMap* in, VSMap* out, [[maybe_unused]] voi
 // Init
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
-    vspapi->configPlugin("com.nmkd.rmv", "rmv", "RIFE motion-vector export plugin for MVTools workflows",
+    vspapi->configPlugin(pluginIdentifier, pluginNamespace, pluginDescription,
                          VS_MAKE_VERSION(9, 0), VAPOURSYNTH_API_VERSION, 0, plugin);
 
     registerCropGrid(plugin, vspapi);
@@ -3499,7 +3526,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                              "hpad:int:opt;"
                              "vpad:int:opt;"
                              "block_reduce:int:opt;"
-                             "chroma:int:opt;",
+                             "chroma:int:opt;"
+                             "candidates:int:opt;",
                              "clip:vnode[];",
                              rifeMVCreate, nullptr, plugin);
 }

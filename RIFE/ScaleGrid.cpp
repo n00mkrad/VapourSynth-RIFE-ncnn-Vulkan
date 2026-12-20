@@ -136,7 +136,7 @@ private:
     static MVAnalysisData createScaledAnalysisData(const MVAnalysisData& source, double scaleX, double scaleY);
     static void validateScaledGrid(const MVAnalysisData& analysisData, bool strict);
     static int scaleVectorComponent(int value, double scale, const char* name);
-    static int computeBlockCoordinate(int blockIndex, int step, int padding, const char* name);
+    static int computeBlockCoordinate(int blockIndex, int step, const char* name);
     static ComponentBounds createComponentBounds(int blockIndex, int step, int padding,
                                                  int blockSize, int size, int pel, const char* name);
     void configureFastPath();
@@ -294,8 +294,8 @@ int ScaleGrid::scaleVectorComponent(const int value, const double scale, const c
     return static_cast<int>(std::lround(scaled));
 }
 
-int ScaleGrid::computeBlockCoordinate(const int blockIndex, const int step, const int padding, const char* const name) {
-    const auto coordinate = static_cast<int64_t>(blockIndex) * step - padding;
+int ScaleGrid::computeBlockCoordinate(const int blockIndex, const int step, const char* const name) {
+    const auto coordinate = static_cast<int64_t>(blockIndex) * step;
     if (coordinate < std::numeric_limits<int>::min() || coordinate > std::numeric_limits<int>::max())
         throw std::runtime_error(std::string(name) + " block coordinate overflows integer storage");
     return static_cast<int>(coordinate);
@@ -304,7 +304,7 @@ int ScaleGrid::computeBlockCoordinate(const int blockIndex, const int step, cons
 ComponentBounds ScaleGrid::createComponentBounds(const int blockIndex, const int step, const int padding,
                                                   const int blockSize, const int size, const int pel,
                                                   const char* const name) {
-    const auto blockCoordinate = computeBlockCoordinate(blockIndex, step, padding, name);
+    const auto blockCoordinate = computeBlockCoordinate(blockIndex, step, name);
     const auto minPixelDelta = -static_cast<int64_t>(padding) - blockCoordinate;
     const auto maxPixelDelta = static_cast<int64_t>(size) - blockSize + padding - blockCoordinate;
     const auto pelValue = static_cast<int64_t>(pel);
@@ -559,8 +559,8 @@ const VSFrame* VS_CC ScaleGrid::getFrame(int n, int activationReason, void* inst
                     auto& vector = vectors[i];
                     const auto blockXIndex = static_cast<int>(i % static_cast<size_t>(d->scaledAnalysisData.nBlkX));
                     const auto blockYIndex = static_cast<int>(i / static_cast<size_t>(d->scaledAnalysisData.nBlkX));
-                    const auto blockX = computeBlockCoordinate(blockXIndex, stepX, d->scaledAnalysisData.nHPadding, "horizontal");
-                    const auto blockY = computeBlockCoordinate(blockYIndex, stepY, d->scaledAnalysisData.nVPadding, "vertical");
+                    const auto blockX = computeBlockCoordinate(blockXIndex, stepX, "horizontal");
+                    const auto blockY = computeBlockCoordinate(blockYIndex, stepY, "vertical");
                     vector.x = scaleVectorComponent(vector.x, d->scaleX, "horizontal");
                     vector.y = scaleVectorComponent(vector.y, d->scaleY, "vertical");
                     vector.sad = scaleSadValue(vector.sad, d->sadScale);

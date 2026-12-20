@@ -11,6 +11,15 @@ That makes it possible to feed RIFE-derived motion into MVTools consumers such a
 
 Interpolation is no longer part of this fork. Use the unmodified upstream RIFE plugin when you want frame interpolation output.
 
+## NCNN build variants
+
+`build_rmv.bat` builds two independently cached plugin variants:
+
+- `build\rifemv.dll` uses the patched current NCNN commit and registers `rmv`.
+- `build_stable\rifemv_stable.dll` uses the original unmodified pinned NCNN commit and registers `rmv_stable`.
+
+Both DLLs can be loaded simultaneously. The examples below use the current `rmv` namespace; substitute `rmv_stable` to run the stable backend. The stable build retains CPU-side `perf_stats` measurements but reports `gpu_timestamps_available=false` because the original NCNN timestamp interface is available only when global NCNN benchmarking is enabled.
+
 ## What this build adds
 
 - `rmv.RIFEMV(...)`
@@ -85,17 +94,17 @@ Interpolation is no longer part of this fork. Use the unmodified upstream RIFE p
   Automatic sharing is additionally scoped by the SAD source clip identity, `bits`, and, for YUV input, the explicit `matrix_in_s` / `range_in_s` override state. In props-driven conversion mode, sharing assumes stable `_Matrix` and `_Range` frame properties for that clip.
 
 - `shared_packed_cache`
-  Controls whether prepacked inference RGB frames are shared across compatible filter instances.
+  Controls whether packed RGB frames for inference and GPU SAD are shared across compatible filter instances.
   Default: `True`.
   `True` / `1` enables cross-instance sharing for the same logical source clip and inference setup.
   `False` / `0` keeps packed-frame reuse local to the current filter instance only.
-  Automatic sharing is scoped by the main `clip` identity, inference width and height, and, for YUV input, the explicit `matrix_in_s` / `range_in_s` override state. In props-driven conversion mode, sharing assumes stable `_Matrix` and `_Range` frame properties for that clip.
+  Automatic sharing is scoped by source clip identity, packed dimensions, cache capacity and, for YUV input, the explicit `matrix_in_s` / `range_in_s` override state. In props-driven conversion mode, sharing assumes stable `_Matrix` and `_Range` frame properties for that clip.
 
 - `packed_cache_mib`
   Memory budget (MiB) for packed inference-frame cache entries.
   Default: `256`.
   Must be greater than `0`.
-  This cache only targets CPU-side inference-input repacking overhead and does not change vector/SAD semantics.
+  Modes 2 and 3 split the CPU packing budget between inference and SAD when a distinct `sad_clip` is supplied. Each cache holds at least two frames. Passing `sad_clip=clip` reuses the inference inputs.
 
 - `blksize_x`, `blksize_y`
   Exported MVTools block size on each axis.
@@ -147,14 +156,18 @@ Interpolation is no longer part of this fork. Use the unmodified upstream RIFE p
   When omitted, conversion uses the `_Range` frame property from the clip being converted. If only the deprecated `_ColorRange` property is present, it is converted to `_Range` first (`_ColorRange=1` limited becomes `_Range=0`, `_ColorRange=0` full becomes `_Range=1`). If both properties exist, `_Range` has priority. When specified, the value overrides range props for both `clip` and `sad_clip` conversion. If a YUV clip has no usable range property, pass an explicit value.
 
 - `hpad`, `vpad`
-  Horizontal and vertical padding written into MV metadata and used for vector clamping.
-  These should match the corresponding `mv.Super` settings when relevant.
+  Reference padding for vector clamping. Match the corresponding `mv.Super` settings.
+  The grid starts at (0, 0) and includes only complete blocks within the visible frame. Padding does not change the block count. On each axis the count is `(size - overlap) // (block_size - overlap)`.
 
 - `block_reduce`
   Controls how dense RIFE flow is reduced to one block vector.
   `0` = center sample.
   `1` = average over the whole block.
   Default: `1`.
+
+- `candidates`
+  Default: `1` (original RIFE vector). In GPU modes 2 and 3, `2` also evaluates the difference between the two predicted flow fields, and `3` additionally evaluates zero motion.
+  Each direction keeps the lowest-SAD candidate, preferring the first on ties. Extra candidates use the same inference pass.
 
 - `chroma`
   If enabled, synthetic SAD includes all RGB channels by default. Otherwise it uses luma only.
@@ -243,7 +256,7 @@ mvfw = core.rmv.ScaleGrid(mvfw, sad_scale=0.75)
 ### Signature
 
 ```python
-mvbw, mvfw = core.rmv.RIFEMV(clip, model_path=..., sad_clip=None, gpu_id=default_gpu, gpu_thread=2, shared_flow_inflight=None, shared_luma_cache=True, shared_packed_cache=True, packed_cache_mib=256, flow_scale=1.0, res_scale=1.0, cpu_flow_resize=None, gpu_mode=0, perf_stats=False, blksize_x=16, blksize_y=None, overlap_x=None, overlap_y=None, pel=1, delta=1, bits=8, sad_y=None, sad_uv=None, sad_stats=False, motion_stats=False, matrix_in_s=None, range_in_s=None, hpad=0, vpad=0, block_reduce=1, chroma=0)
+mvbw, mvfw = core.rmv.RIFEMV(clip, model_path=..., sad_clip=None, gpu_id=default_gpu, gpu_thread=2, shared_flow_inflight=None, shared_luma_cache=True, shared_packed_cache=True, packed_cache_mib=256, flow_scale=1.0, res_scale=1.0, cpu_flow_resize=None, gpu_mode=0, perf_stats=False, blksize_x=16, blksize_y=None, overlap_x=None, overlap_y=None, pel=1, delta=1, bits=8, sad_y=None, sad_uv=None, sad_stats=False, motion_stats=False, matrix_in_s=None, range_in_s=None, hpad=0, vpad=0, block_reduce=1, chroma=0, candidates=1)
 ```
 
 ### Return value
@@ -262,7 +275,7 @@ mvbw, mvfw = core.rmv.RIFEMV(...)
 - `0`/`False` = force GPU resize
 - `1`/`True` = force CPU resize
 
-`perf_stats` enables per-filter performance timing. When enabled, a summary is printed to `stderr` when the filter instance is freed (end of clip processing).
+`perf_stats` enables per-filter performance timing. When enabled, a summary is printed to `stderr` when the filter instance is freed (end of clip processing). The current build reports `gpu_timestamps_available=true`; the stable build reports `gpu_timestamps_available=false` and omits the Vulkan timestamp fields while retaining the CPU-side fields.
 
 `perf_stats` now reports:
 - `semaphore_wait_ms` total wait

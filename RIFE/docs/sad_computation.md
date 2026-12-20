@@ -33,14 +33,16 @@ The same `sad` formula is used in all vector-export paths:
 - `sadMultiplier = sad_multiplier`: positive post-scale applied to the final exported SAD values
 - `useChroma = mv_chroma`: if `1`, SAD uses all RGB channels; if `0`, SAD uses luma only
 - `sad_y`, `sad_uv`: optional `RIFEMV` GPU-full synthetic Rec.709 Y/Cb/Cr SAD multipliers. When either is provided, `mv_chroma=1` is required and missing values default to `1.0`. Omitting both preserves the legacy RGB-channel SAD path.
-- `hPadding = mv_hpad`, `vPadding = mv_vpad`: virtual horizontal and vertical analysis padding used for block placement and vector clamping
+- `hPadding = hpad`, `vPadding = vpad`: reference padding used for vector clamping, not block placement
 - `blockReduce`: how per-pixel motion inside a block is reduced to a single block vector, where `0 = center sample` and `1 = average of the whole block`
 
 Block coordinates are derived from block-grid coordinates `(bx, by)`, where `bx` and `by` are integer block indices in the horizontal and vertical block grid:
 
 ```text
-blockX = bx * step - hPadding
-blockY = by * step - vPadding
+blockX = bx * stepX
+blockY = by * stepY
+blocksX = (width - overlapX) // stepX
+blocksY = (height - overlapY) // stepY
 ```
 
 Any pixel read outside the frame is edge-clamped:
@@ -63,7 +65,7 @@ Channel selection in the 4-channel exported flow tensor is:
 - backward vectors use flow channels `0, 1`
 - forward vectors use flow channels `2, 3`
 
-The exported vector components are:
+The first candidate's vector components are:
 
 ```text
 vx = round(-2 * flowX * (sourceWidth  / inferenceWidth)  * pel)
@@ -88,6 +90,8 @@ The synthetic SAD uses whole-pixel offsets derived from the clamped vector. This
 pixelDx = round(vx / pel)
 pixelDy = round(vy / pel)
 ```
+
+With `candidates >= 2` in GPU modes 2 and 3, the second candidate replaces `-2 * flow` with `otherFlow - flow` for each axis, where `otherFlow` is the opposite direction's reduced flow at the same block. It uses the same scaling, rounding and clamping. With `candidates=3`, zero motion is also considered. The lowest SAD wins independently in each direction. Duplicate vectors are skipped and ties retain the earlier candidate.
 
 ## Synthetic SAD formula
 

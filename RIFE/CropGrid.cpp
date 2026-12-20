@@ -303,8 +303,8 @@ bool CropGrid::cropMotionVectorGrid(const std::vector<MVToolsVector>& srcVectors
 
         for (auto x = 0; x < dstBlkX; x++) {
             auto& vector = dstRow[x];
-            const auto blockX = x * stepX - dstAnalysisData.nHPadding;
-            const auto blockY = y * stepY - dstAnalysisData.nVPadding;
+            const auto blockX = x * stepX;
+            const auto blockY = y * stepY;
             vector.x = motionVectorGridClampComponent(vector.x, dstAnalysisData.nPel, blockX, dstAnalysisData.nBlkSizeX,
                                                       dstAnalysisData.nWidth, dstAnalysisData.nHPadding);
             vector.y = motionVectorGridClampComponent(vector.y, dstAnalysisData.nPel, blockY, dstAnalysisData.nBlkSizeY,

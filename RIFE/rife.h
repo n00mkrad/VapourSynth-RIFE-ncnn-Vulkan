@@ -57,8 +57,6 @@ struct RIFEFlowReduceConfig final {
     int internalBlockSizeY;
     int internalStepX;
     int internalStepY;
-    int internalHPadding;
-    int internalVPadding;
     int blockReduce;
 };
 
@@ -82,13 +80,12 @@ struct RIFEGpuMotionVectorConfig final {
     int internalBlockSizeY;
     int internalStepX;
     int internalStepY;
-    int internalHPadding;
-    int internalVPadding;
     int pel;
     int blockReduce;
     int bits;
     int useChroma;
     int weightedSad;
+    int candidates;
     float motionScaleX;
     float motionScaleY;
     float sadY;

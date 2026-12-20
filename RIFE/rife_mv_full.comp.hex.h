@@ -33,8 +33,6 @@ int internal_block_size_y;
 
 int internal_step_x;
 int internal_step_y;
-int internal_pad_x;
-int internal_pad_y;
 
 int pel;
 int reduce_mode;
@@ -48,8 +46,7 @@ int weighted_sad;
 
 float sad_y;
 float sad_uv;
-float reserved2;
-float reserved3;
+int candidates;
 } p;
 
 int clampi(int value, int limit)
@@ -266,16 +263,41 @@ uint y;
 uint sad;
 };
 
-MotionVector make_vector(float flow_x, float flow_y, int block_x, int block_y, bool swap_sad_images)
+ivec2 clamp_vector(vec2 displacement, int block_x, int block_y)
 {
-int x = round_away(-2.f * flow_x * p.motion_scale_x * float(p.pel));
-int y = round_away(-2.f * flow_y * p.motion_scale_y * float(p.pel));
+int x = round_away(displacement.x * p.motion_scale_x * float(p.pel));
+int y = round_away(displacement.y * p.motion_scale_y * float(p.pel));
 x = clamp_mv_component(x, block_x, p.block_size_x, p.image_w, p.pad_x);
 y = clamp_mv_component(y, block_y, p.block_size_y, p.image_h, p.pad_y);
-int pixel_dx = round_away(float(x) / float(p.pel));
-int pixel_dy = round_away(float(y) / float(p.pel));
+return ivec2(x, y);
+}
+
+MotionVector score_vector(ivec2 candidate, int block_x, int block_y, bool swap_sad_images)
+{
+int pixel_dx = round_away(float(candidate.x) / float(p.pel));
+int pixel_dy = round_away(float(candidate.y) / float(p.pel));
 uint sad = compute_sad(pixel_dx, pixel_dy, block_x, block_y, swap_sad_images);
-return MotionVector(uint(x), uint(y), sad);
+return MotionVector(uint(candidate.x), uint(candidate.y), sad);
+}
+
+MotionVector make_vector(vec2 flow, vec2 other_flow, int block_x, int block_y, bool swap_sad_images, out bool needs_zero)
+{
+ivec2 original = clamp_vector(-2.f * flow, block_x, block_y);
+MotionVector best = score_vector(original, block_x, block_y, swap_sad_images);
+needs_zero = false;
+if (p.candidates > 1 && best.sad != 0u)
+{
+// The midpoint fields also give an endpoint displacement without assuming symmetric motion.
+ivec2 difference = clamp_vector(other_flow - flow, block_x, block_y);
+if (difference != original)
+{
+MotionVector other = score_vector(difference, block_x, block_y, swap_sad_images);
+if (other.sad < best.sad)
+best = other;
+}
+needs_zero = best.sad != 0u && original != ivec2(0) && difference != ivec2(0);
+}
+return best;
 }
 
 void store_vector(int vector_index, MotionVector motion)
@@ -304,13 +326,25 @@ return;
 
 int by = block_index / p.blk_x;
 int bx = block_index - by * p.blk_x;
-int block_x = bx * p.step_x - p.pad_x;
-int block_y = by * p.step_y - p.pad_y;
-int internal_block_x = bx * p.internal_step_x - p.internal_pad_x;
-int internal_block_y = by * p.internal_step_y - p.internal_pad_y;
+int block_x = bx * p.step_x;
+int block_y = by * p.step_y;
+int internal_block_x = bx * p.internal_step_x;
+int internal_block_y = by * p.internal_step_y;
 vec4 reduced = reduce_flow_block(internal_block_x, internal_block_y);
 
-store_vector(block_index, make_vector(reduced.x, reduced.y, block_x, block_y, false));
-store_vector(block_count + block_index, make_vector(reduced.z, reduced.w, block_x, block_y, true));
+bool backward_zero, forward_zero;
+MotionVector backward = make_vector(reduced.xy, reduced.zw, block_x, block_y, false, backward_zero);
+MotionVector forward_mv = make_vector(reduced.zw, reduced.xy, block_x, block_y, true, forward_zero);
+// Zero displacement compares the same two blocks in either direction.
+if (p.candidates == 3 && (backward_zero || forward_zero))
+{
+MotionVector stationary = score_vector(ivec2(0), block_x, block_y, false);
+if (stationary.sad < backward.sad)
+backward = stationary;
+if (stationary.sad < forward_mv.sad)
+forward_mv = stationary;
+}
+store_vector(block_index, backward);
+store_vector(block_count + block_index, forward_mv);
 }
 )glsl";

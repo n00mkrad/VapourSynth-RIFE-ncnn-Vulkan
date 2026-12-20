@@ -259,7 +259,9 @@ These measurements were essential for distinguishing actual bottlenecks from att
 
 ### Build and benchmark reliability notes
 
-The supplied `build_rmv.bat` remains the reference build path and renames the built plugin to `rifemv.dll`, which is the filename linked into VapourSynth.
+The supplied `build_rmv.bat` remains the reference build path. It configures and builds the patched current NCNN variant as `build\rifemv.dll` with namespace `rmv`, then builds the original pinned NCNN variant as `build_stable\rifemv_stable.dll` with namespace `rmv_stable`. Separate source and build directories preserve both NCNN states and their independent build caches. The stable build compiles out optional Vulkan timestamp collection because the unmodified pinned NCNN exposes that interface only through its global benchmark mode; CPU-side performance statistics remain available.
+
+The current NCNN changes are committed on a local NCNN branch. The parent repository therefore references a commit that must be pushed to an accessible fork before a fresh clone on another machine can initialize that submodule revision.
 
 During a clean configuration after the NCNN update, `ccache` stalled while compiling CMake probe programs in the managed environment. Building with `CCACHE_DISABLE=1` allowed configuration and compilation to proceed. This was a build-environment/cache issue, not a plugin-source performance regression.
 
